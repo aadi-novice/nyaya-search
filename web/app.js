@@ -26,6 +26,33 @@ function clear(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
+const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// PDF text keeps the printed line breaks. Join single breaks into spaces and keep
+// paragraph breaks. The length does not change, so character offsets still hold.
+function reflow(text) {
+  return (text || "").replace(/([^\n])\n(?=[^\n])/g, "$1 ");
+}
+
+// --- theme -------------------------------------------------------------------------------
+
+function currentTheme() {
+  const set = document.documentElement.dataset.theme;
+  if (set === "light" || set === "dark") return set;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function syncThemeToggle() {
+  $("theme-toggle").setAttribute("aria-pressed", String(currentTheme() === "dark"));
+}
+
+function toggleTheme() {
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("nyaya-theme", next); } catch (_) { /* private mode */ }
+  syncThemeToggle();
+}
+
 // --- notices and health ------------------------------------------------------------------
 
 function renderNotices(notices) {
@@ -41,7 +68,7 @@ async function loadNotices() {
     const h = await r.json();
     renderNotices(h.notices);
     if (h.active_version) {
-      $("index-version").textContent = "index " + h.active_version;
+      $("index-version").textContent = "Index " + h.active_version;
       $("index-version").hidden = false;
     }
   } catch (_) {
@@ -77,37 +104,56 @@ function citationText(ref) {
   return parts.filter(Boolean).join(", ");
 }
 
+// The line a lawyer pastes into a brief: "Case v. State, [2025] 1 S.C.R. 230, para 13, p. 236".
+function citationLine(ref) {
+  return ref.case_name + ", " + citationText(ref);
+}
+
 function refTags(ref) {
   return [ZONE_LABELS[ref.zone], OPINION_LABELS[ref.opinion_type]]
     .filter(Boolean)
     .map((l) => el("span", { className: "tag", text: l }));
 }
 
-// "Case v. State, [2025] 1 S.C.R. 230, para 13, p. 236" plus zone and opinion labels.
 function refDetails(ref) {
   return el("span", { className: "ref" }, [
     el("a", { href: judgmentLink(ref), className: "case-name", text: ref.case_name }),
-    ", " + citationText(ref),
+    el("span", { className: "cite-text", text: ", " + citationText(ref) }),
     ...refTags(ref),
   ]);
 }
 
-// A verified citation: a chip that jumps to the source passage, the reference, the quote.
-function renderCitation(c) {
-  const chip = el("button", {
-    type: "button",
-    className: "chip",
-    text: c.passage_label,
-    title: "Show this passage in the sources",
-    "aria-label": "Show passage " + c.passage_label + " in the sources",
-    onclick: () => {
-      if (!focusSource(c.chunk_id, c.quote)) location.href = judgmentLink(c);
-    },
+// "Copy citation": shown only where the clipboard is available (https or localhost).
+function copyButton(getText, label) {
+  if (!navigator.clipboard || !window.isSecureContext) return null;
+  const name = label || "Copy citation";
+  const b = el("button", { type: "button", className: "text-button", text: name });
+  b.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(getText());
+      b.textContent = "Copied";
+    } catch (_) {
+      b.textContent = "Copy failed";
+    }
+    setTimeout(() => { b.textContent = name; }, 1600);
   });
+  return b;
+}
+
+// A verified citation, set as a sidenote: the reference, the quote, the stamp.
+function renderCitation(c) {
   return el("li", { className: "citation" }, [
-    chip,
-    refDetails(c),
+    el("span", { className: "ref" }, [
+      el("span", { className: "label", text: c.passage_label }),
+      el("a", { href: judgmentLink(c), className: "case-name", text: c.case_name }),
+      el("span", { className: "cite-text", text: ", " + citationText(c) }),
+      ...refTags(c),
+    ]),
     el("blockquote", { text: "“" + c.quote + "”" }),
+    el("div", { className: "citation-foot" }, [
+      el("span", { className: "stamp", text: "Quote checked", title: "Code found this quote word for word in the cited passage" }),
+      copyButton(() => citationLine(c)),
+    ]),
   ]);
 }
 
@@ -120,9 +166,19 @@ function renderPassages(passages, refusedNote) {
     ])));
 }
 
+// --- tabs (narrow screens) -----------------------------------------------------------------
+
+function selectTab(name) {
+  document.querySelector(".results-grid").dataset.tab = name;
+  $("tab-answer").setAttribute("aria-selected", String(name === "answer"));
+  $("tab-sources").setAttribute("aria-selected", String(name === "sources"));
+}
+
+const tabsShown = () => getComputedStyle(document.querySelector(".tabs")).display !== "none";
+
 // --- sources (POST /search) ----------------------------------------------------------------
 
-const sources = new Map(); // chunk_id -> { card, textEl, text }
+const sources = new Map(); // chunk_id -> { card, textEl, text, toggle }
 
 function formatDate(iso) {
   if (!iso) return null;
@@ -163,16 +219,16 @@ function scoreView(p, ctx) {
 }
 
 function sourceCard(p, ctx) {
-  const textEl = el("div", { className: "source-text", text: p.text });
+  const text = reflow(p.text);
+  const textEl = el("div", { className: "source-text", text });
   const card = el("li", { className: "source", id: "src-" + p.rank, tabindex: "-1" });
   const toggle = el("button", {
     type: "button",
-    className: "link-button",
+    className: "text-button",
     text: "Show full passage",
     "aria-expanded": "false",
     onclick: () => setOpen(card, !card.classList.contains("open")),
   });
-  const meta = [citationText(p), formatDate(p.decision_date)].filter(Boolean).join(" · ");
   card.append(
     el("div", { className: "source-head" }, [
       el("span", { className: "rank", text: String(p.rank) }),
@@ -181,14 +237,20 @@ function sourceCard(p, ctx) {
       ]),
       el("span", { className: "cited-as", hidden: true }),
     ]),
-    el("p", { className: "source-meta" }, [meta, ...refTags(p), scoreView(p, ctx)]),
+    el("p", { className: "source-meta" }, [
+      el("span", { text: citationText(p) }),
+      p.decision_date ? el("span", { text: formatDate(p.decision_date) }) : null,
+      ...refTags(p),
+      scoreView(p, ctx),
+    ]),
     textEl,
     el("div", { className: "source-actions" }, [
       toggle,
       el("a", { href: judgmentLink(p), text: "Open in judgment" }),
+      copyButton(() => citationLine(p)),
     ]),
   );
-  sources.set(p.chunk_id, { card, textEl, text: p.text, toggle });
+  sources.set(p.chunk_id, { card, textEl, text, toggle });
   return card;
 }
 
@@ -219,13 +281,18 @@ function capitalise(s) {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
 }
 
+function setSourceCount(n) {
+  $("tab-sources-count").textContent = n ? "(" + n + ")" : "";
+}
+
 function renderSources(data) {
   const box = $("sources");
   clear(box);
   sources.clear();
   const n = data.passages.length;
-  const secs = data.timings_ms && data.timings_ms.total ? " · " + seconds(data.timings_ms.total) : "";
+  const secs = data.timings_ms && data.timings_ms.total ? " in " + seconds(data.timings_ms.total) : "";
   $("sources-meta").textContent = n ? n + " passage" + (n === 1 ? "" : "s") + secs : "";
+  setSourceCount(n);
   const banner = searchBanner(data);
   if (banner) box.append(el("p", { className: "status-banner", text: banner }));
   const scores = data.passages.map((p) => p.rerank_score).filter((x) => typeof x === "number");
@@ -261,13 +328,13 @@ function markQuote(s, quote) {
 function focusSource(chunkId, quote) {
   const s = sources.get(chunkId);
   if (!s) return false;
+  if (tabsShown()) selectTab("sources");
   unmarkAll();
   setOpen(s.card, true);
   const mark = markQuote(s, quote);
   s.card.classList.add("flash");
   s.card.focus({ preventScroll: true });
-  const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  (mark || s.card).scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "center" });
+  (mark || s.card).scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "center" });
   setTimeout(() => s.card.classList.remove("flash"), 1800);
   return true;
 }
@@ -298,12 +365,25 @@ function annotateSources(data) {
 
 // --- answer parts --------------------------------------------------------------------------
 
+// Each sentence is a row: the sentence with its passage chips, and beside it (on
+// wide screens) or under it the citations that support it.
 function renderAnswer(sentences) {
-  return el("ol", { className: "answer" }, sentences.map((s) =>
-    el("li", { className: "sentence" }, [
-      el("p", {}, [s.sentence, el("span", { className: "verified", text: "✓ quote checked" })]),
-      el("ul", { className: "citations" }, s.citations.map(renderCitation)),
-    ])));
+  return el("ol", { className: "answer" }, sentences.map((s) => {
+    const chips = s.citations.map((c) => el("button", {
+      type: "button",
+      className: "chip",
+      text: c.passage_label,
+      title: "Show this passage in the sources",
+      "aria-label": "Show passage " + c.passage_label + " in the sources",
+      onclick: () => {
+        if (!focusSource(c.chunk_id, c.quote)) location.href = judgmentLink(c);
+      },
+    }));
+    return el("li", { className: "sentence" }, [
+      el("p", { className: "sentence-text" }, [s.sentence, el("span", { className: "sentence-cites" }, chips)]),
+      el("ul", { className: "citations", "aria-label": "Citations for this sentence" }, s.citations.map(renderCitation)),
+    ]);
+  }));
 }
 
 function renderGaps(gaps) {
@@ -328,7 +408,7 @@ function renderUnverified(items) {
   if (!items || !items.length) return null;
   const n = items.length;
   return el("details", { className: "unverified" }, [
-    el("summary", { text: "Show " + n + " unverified sentence" + (n === 1 ? "" : "s") }),
+    el("summary", { text: "Show " + n + " sentence" + (n === 1 ? "" : "s") + " that failed the check" }),
     el("p", { className: "hint", text: "These sentences failed the citation check. Do not rely on them." }),
     el("ul", {}, items.map((u) =>
       el("li", {}, [
@@ -347,13 +427,19 @@ function seconds(ms) {
 
 function renderTimings(data) {
   const t = data.timings_ms || {};
-  const parts = Object.entries(t).map(([k, v]) => k + " " + Math.round(v) + " ms");
   const v = data.versions || {};
-  return el("p", { className: "timings" }, [
-    parts.join(" · "),
-    v.index_version ? " · index " + v.index_version : "",
-    v.reranker_fallback_used ? " · fallback reranker used" : "",
-  ]);
+  const parts = Object.entries(t).map(([k, ms]) => el("span", { text: k + " " + Math.round(ms) + " ms" }));
+  if (v.index_version) parts.push(el("span", { text: "index " + v.index_version }));
+  if (v.llm_model) parts.push(el("span", { text: "model " + v.llm_model }));
+  const out = [];
+  if (v.reranker_fallback_used) {
+    out.push(el("p", { className: "note", text: "The fallback reranker was used, so the passage order may be less precise." }));
+  }
+  out.push(el("details", { className: "run-info" }, [
+    el("summary", { text: t.total ? "Answered in " + seconds(t.total) : "Run details" }),
+    el("p", { className: "timings" }, parts),
+  ]));
+  return out;
 }
 
 function describeFilters(f) {
@@ -385,10 +471,11 @@ function renderResponse(data, haveSources) {
       out.push(renderUnverified(data.unverified));
       break;
     case "refused":
-      out.push(title("No relevant judgment found"));
+      out.push(title("No judgment in the index answers this"));
       out.push(el("p", { className: "state-body", text:
         "The retrieved passages do not support an answer, so none is given." +
-        (haveSources && data.nearest_passages.length ? " The nearest passages are listed under Sources." : "") }));
+        (haveSources && data.nearest_passages.length ? " The nearest passages are listed under Sources." : "") +
+        " Try naming the Act, the section or the legal test you have in mind." }));
       out.push(renderGaps(data.gaps));
       out.push(renderUnverified(data.unverified));
       if (!haveSources && data.nearest_passages.length) {
@@ -408,21 +495,40 @@ function renderResponse(data, haveSources) {
       break;
     case "no_match_with_filters":
       out.push(title("No judgment matches the filters"));
-      out.push(el("p", { text: "Filters: " + describeFilters(data.filters_applied || {}) + "." }));
+      out.push(el("p", { className: "state-body", text: "Filters: " + describeFilters(data.filters_applied || {}) +
+        ". Widen the years or clear a filter, then search again." }));
       break;
     default:
       out.push(title("The answer could not be written"));
       out.push(el("p", { className: "error", text: data.passages_note || (data.notices || [])[0] || "The request failed." }));
   }
-  out.push(renderTimings(data));
+  out.push(...renderTimings(data));
   return out;
 }
 
+// --- waiting: two real stages -----------------------------------------------------------------
+
+const STAGES = [
+  { idle: "Find passages", running: "Finding passages" },
+  { idle: "Write the answer and check each quote", running: "Writing the answer and checking each quote" },
+];
+
 function renderPending() {
   return el("div", { className: "pending" }, [
-    el("p", { text: "The answer appears here once each of its quotes has been checked against the cited passage." }),
+    el("ol", { className: "stages", id: "stages" }, STAGES.map((s) =>
+      el("li", { className: "stage" }, [el("span", { text: s.idle }), " ", el("span", { className: "stage-time" })]))),
     ...[1, 2, 3, 4, 5].map(() => el("div", { className: "skeleton" })),
   ]);
+}
+
+// state: "running" | "done"; note: shown after the label when done.
+function setStage(i, state, note) {
+  const list = $("stages");
+  if (!list) return;
+  const li = list.children[i];
+  li.className = "stage " + state;
+  li.firstChild.textContent = state === "running" ? STAGES[i].running : (note || STAGES[i].idle);
+  if (state === "done") li.lastChild.textContent = "";
 }
 
 // --- form ------------------------------------------------------------------------------
@@ -462,7 +568,8 @@ function errorMessage(status, body) {
 
 let progressTimer = null;
 
-function setBusy(busy, label) {
+// Busy state: the button, the status line, and the elapsed time on the running stage.
+function setBusy(busy, label, stage) {
   $("submit").disabled = busy;
   $("progress").hidden = !busy;
   clearInterval(progressTimer);
@@ -470,7 +577,9 @@ function setBusy(busy, label) {
     const start = Date.now();
     const tick = () => {
       const s = Math.floor((Date.now() - start) / 1000);
-      $("progress-text").textContent = label + (s ? " … " + s + " s" : "");
+      $("progress-text").textContent = label + (s ? ", " + s + " s" : "");
+      const list = $("stages");
+      if (list && stage !== undefined) list.children[stage].lastChild.textContent = s ? s + " s" : "";
     };
     tick();
     progressTimer = setInterval(tick, 500);
@@ -492,11 +601,21 @@ async function post(path, body, signal) {
     return { data };
   } catch (e) {
     if (e && e.name === "AbortError") return { aborted: true };
-    return { error: "Could not reach the server." };
+    return { error: "Could not reach the server. Check the connection and search again." };
   }
 }
 
 let inflight = null;
+
+function showQuestion(question, filters) {
+  document.body.classList.add("has-results");
+  $("results").hidden = false;
+  $("question-title").textContent = question;
+  document.title = question + " — Nyaya Search";
+  $("applied-filters").textContent = filters ? "Filters: " + describeFilters(filters) : "";
+  $("applied-filters").hidden = !filters;
+  selectTab("answer");
+}
 
 async function onSubmit(event) {
   event.preventDefault();
@@ -514,29 +633,34 @@ async function onSubmit(event) {
   history.replaceState(null, "", url);
 
   showError("");
-  $("about").hidden = true;
-  $("results").hidden = false;
+  showQuestion(question, filters);
   clear($("answer"));
   clear($("sources"));
   sources.clear();
   $("sources-meta").textContent = "";
+  setSourceCount(0);
   $("sources").append(el("div", { className: "pending" }, [1, 2, 3].map(() => el("div", { className: "skeleton" }))));
   $("answer").append(renderPending());
 
   try {
     // 1. the ranked passages, no LLM
-    setBusy(true, "Searching passages");
+    setStage(0, "running");
+    setBusy(true, "Finding passages", 0);
     const s = await post("/search", body, controller.signal);
     if (s.aborted) return;
     if (s.data) {
       renderNotices(s.data.notices);
       renderSources(s.data);
+      const n = s.data.passages.length;
+      setStage(0, "done", n ? "Found " + n + " passage" + (n === 1 ? "" : "s") : "No passages found");
     } else {
       clear($("sources"));
       $("sources").append(el("p", { className: "status-banner", text: s.error }));
+      setStage(0, "done", "Passage search failed");
     }
     // 2. the written answer, checked quote by quote
-    setBusy(true, "Writing a checked answer");
+    setStage(1, "running");
+    setBusy(true, "Writing a checked answer", 1);
     const a = await post("/ask", body, controller.signal);
     if (a.aborted) return;
     clear($("answer"));
@@ -563,48 +687,87 @@ function clearFilters() {
 
 // --- judgment view (/judgment/{path}?highlight=chunk_id) --------------------------------
 
+function fact(term, value) {
+  if (!value) return [];
+  return [el("dt", { text: term }), el("dd", { text: value })];
+}
+
 async function showJudgment() {
   $("ask-view").hidden = true;
   $("judgment-view").hidden = false;
+  // Back to the results the reader came from, when they came from this site.
+  if (document.referrer && new URL(document.referrer).origin === location.origin && history.length > 1) {
+    $("back-link").textContent = "Back to results";
+    $("back-link").addEventListener("click", (e) => { e.preventDefault(); history.back(); });
+  }
   const box = $("judgment");
-  const r = await fetch(location.pathname + location.search, {
-    headers: { accept: "application/json" },
-  });
+  let r = null;
   let j = null;
-  try { j = await r.json(); } catch (_) { j = null; }
-  if (!r.ok || !j) {
-    box.append(el("p", { className: "error", text: errorMessage(r.status, j) }));
+  try {
+    // Same URL as this page, told apart only by Accept, and the HTML response has no
+    // "Vary: Accept": skip the HTTP cache or the browser may hand back the page itself.
+    r = await fetch(location.pathname + location.search, {
+      headers: { accept: "application/json" },
+      cache: "no-store",
+    });
+    j = await r.json();
+  } catch (_) {
+    j = null;
+  }
+  if (!r || !r.ok || !j) {
+    box.append(el("p", { className: "error", text: r ? errorMessage(r.status, j) : "Could not reach the server." }));
     return;
   }
   document.title = j.title + " — Nyaya Search";
   box.append(
-    el("h2", { text: j.title }),
-    el("p", { className: "meta", text: [j.scr_citation, j.neutral_citation, formatDate(j.decision_date)]
-      .filter(Boolean).join(" · ") }),
-    el("p", { className: "meta", text: "Bench: " + j.judges.join(", ") +
-      (j.author_judge ? " · Author: " + j.author_judge : "") +
-      " · Disposal: " + j.disposal }),
+    el("h1", { className: "judgment-title", text: j.title }),
+    el("dl", { className: "facts" }, [
+      ...fact("Reported", j.scr_citation),
+      ...fact("Neutral citation", j.neutral_citation),
+      ...fact("Decided", formatDate(j.decision_date)),
+      ...fact("Bench", (j.judges || []).join(", ")),
+      ...fact("Author", j.author_judge),
+      ...fact("Disposal", j.disposal),
+    ]),
   );
   if (!j.clean_text) {
     box.append(el("p", { className: "note", text: "No PDF text is available for this judgment." }));
     return;
   }
-  const text = j.clean_text;
+  const text = reflow(j.clean_text);
   const h = j.highlight;
   const body = el("div", { className: "judgment-text" });
   if (h && h.char_end > h.char_start && h.char_end <= text.length) {
-    const mark = el("mark", { id: "highlight", text: text.slice(h.char_start, h.char_end) });
+    const mark = el("mark", { id: "highlight", tabindex: "-1", text: text.slice(h.char_start, h.char_end) });
     body.append(text.slice(0, h.char_start), mark, text.slice(h.char_end));
-    box.append(body);
+    const go = () => {
+      mark.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "center" });
+      mark.focus({ preventScroll: true });
+    };
+    box.append(
+      el("div", { className: "judgment-tools" }, [
+        el("button", { type: "button", className: "primary", text: "Go to the cited passage", onclick: go }),
+        copyButton(() => j.title + ", " + [j.scr_citation, j.neutral_citation].filter(Boolean).join(", ")),
+      ]),
+      body,
+    );
     mark.scrollIntoView({ block: "center" });
   } else {
     body.textContent = text;
-    box.append(body);
+    box.append(
+      el("div", { className: "judgment-tools" }, [
+        copyButton(() => j.title + ", " + [j.scr_citation, j.neutral_citation].filter(Boolean).join(", ")),
+      ]),
+      body,
+    );
   }
 }
 
 // --- start -----------------------------------------------------------------------------
 
+syncThemeToggle();
+$("theme-toggle").addEventListener("click", toggleTheme);
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncThemeToggle);
 loadNotices();
 if (location.pathname.startsWith("/judgment/")) {
   showJudgment();
@@ -622,6 +785,8 @@ if (location.pathname.startsWith("/judgment/")) {
     $(id).addEventListener("input", updateFilterCount);
   }
   $("clear-filters").addEventListener("click", clearFilters);
+  $("tab-answer").addEventListener("click", () => selectTab("answer"));
+  $("tab-sources").addEventListener("click", () => selectTab("sources"));
   for (const b of document.querySelectorAll(".example")) {
     b.addEventListener("click", () => {
       $("question").value = b.dataset.q;
