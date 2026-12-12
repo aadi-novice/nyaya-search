@@ -209,6 +209,14 @@ class Llm(_Section):
     repair_min_seconds_left: int
 
 
+class Rewrite(_Section):
+    """The plain-language rewrite (POST /rewrite), used only when the page asks."""
+
+    prompt: str = "rewrite_v1"  # prompts/<prompt>.md
+    timeout_s: float = Field(default=8.0, gt=0)
+    max_chars: int = Field(default=300, ge=20)  # a longer reply is not one question
+
+
 class Timeouts(_Section):
     request_s: int
     llm_s: int
@@ -355,6 +363,7 @@ class Settings(_Section):
     retrieval: Retrieval
     refusal: Refusal
     llm: Llm
+    rewrite: Rewrite = Rewrite()
     timeouts: Timeouts
     load: Load
     g6: G6

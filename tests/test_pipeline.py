@@ -16,13 +16,14 @@ from nyaya.contracts import (
     Filters,
     JudgmentRecord,
     OpinionType,
+    RewriteRequest,
     Route,
     SearchHit,
     Status,
     UnverifiedSentence,
     Zone,
 )
-from nyaya.pipeline import Deps, ask, error_response
+from nyaya.pipeline import Deps, ask, error_response, rewrite
 
 SETTINGS = load_settings(env_file=None)
 
@@ -766,3 +767,67 @@ def test_ask_alone_never_fills_the_cache():
     ask(req(), deps)
     ask(req(), deps)
     assert len(cache) == 0 and deps.reranker.calls == 2
+
+
+# --- rewrite (the page's "Plain language" switch) ----------------------------------
+
+EVERYDAY = "I want to abort a baby, I am female i live in maharashtra is that fine or nah ?"
+LEGAL = (
+    "When is termination of pregnancy lawful under the Medical Termination of Pregnancy Act, 1971?"
+)
+
+
+def test_rewrite_returns_the_legal_question():
+    llm = FakeLLM({"legal_question": "  " + LEGAL + "\n"})
+    deps, traces = make_deps(llm=llm)
+    resp = rewrite(RewriteRequest(question=f"  {EVERYDAY} "), deps)
+    assert resp.question == EVERYDAY
+    assert resp.legal_question == LEGAL
+    assert resp.rewritten is True and resp.note is None
+    system, user = llm.calls[0]
+    assert "Never add a fact" in system and EVERYDAY in user
+    assert "total" in resp.timings_ms
+    assert traces == []  # /ask traces the question it is sent
+
+
+def test_rewrite_unchanged_question_is_not_marked_rewritten():
+    deps, _ = make_deps(llm=FakeLLM({"legal_question": LEGAL}))
+    resp = rewrite(RewriteRequest(question=LEGAL), deps)
+    assert resp.legal_question == LEGAL and resp.rewritten is False
+
+
+def test_rewrite_skips_the_llm_for_a_citation():
+    llm = FakeLLM({"legal_question": "something else"})
+    deps, _ = make_deps(llm=llm)
+    resp = rewrite(RewriteRequest(question="[2025] 1 S.C.R. 230"), deps)
+    assert resp.legal_question == "[2025] 1 S.C.R. 230" and resp.rewritten is False
+    assert resp.note == "a citation is searched as written"
+    assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    ("llm", "note"),
+    [
+        (None, "kept your words (the language model is unavailable)"),
+        (
+            FakeLLM(exc=LLMUnavailable("RateLimitError")),
+            "kept your words (the language model is unavailable)",
+        ),
+        (
+            FakeLLM(exc=LLMBadJSON("invalid JSON", "x")),
+            "kept your words (the rewrite was not usable)",
+        ),
+        (FakeLLM({"query": LEGAL}), "kept your words (the rewrite was not usable)"),
+        (FakeLLM({"legal_question": 42}), "kept your words (the rewrite was not usable)"),
+        (FakeLLM({"legal_question": "   "}), "kept your words (the rewrite was not usable)"),
+        (
+            FakeLLM({"legal_question": "word " * 100}),
+            "kept your words (the rewrite was not usable)",
+        ),
+    ],
+)
+def test_rewrite_falls_back_to_the_question(llm, note):
+    deps, _ = make_deps(llm=llm)
+    resp = rewrite(RewriteRequest(question=EVERYDAY), deps)
+    assert resp.legal_question == EVERYDAY
+    assert resp.rewritten is False and resp.note == note

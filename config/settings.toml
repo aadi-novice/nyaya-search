@@ -203,6 +203,14 @@ max_output_tokens = 1200
 reasoning_effort = "low"
 repair_min_seconds_left = 4
 
+[rewrite]
+# The page's "Plain language" switch: one extra LLM call that turns an everyday
+# question into a legal research question before /search and /ask. Off by
+# default on the page, so the evaluated path is unchanged.
+prompt = "rewrite_v1"
+timeout_s = 8
+max_chars = 300
+
 [timeouts]
 request_s = 30
 llm_s = 12

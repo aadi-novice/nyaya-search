@@ -325,6 +325,27 @@ class SearchResponse(Contract):
     timings_ms: dict[str, float]
 
 
+class RewriteRequest(Contract):
+    """POST /rewrite: a question in everyday words (the page's "Plain language" switch)."""
+
+    question: str = Field(min_length=1)
+
+
+class RewriteResponse(Contract):
+    """The legal research question to search with.
+
+    `rewritten` is false when `legal_question` is the original text: the question
+    was already a legal question or a citation, or the LLM was unavailable or
+    gave an unusable reply (`note` then says why).
+    """
+
+    question: str
+    legal_question: str
+    rewritten: bool
+    note: str | None = None
+    timings_ms: dict[str, float]
+
+
 # --- search ----------------------------------------------------------------------
 
 
@@ -353,6 +374,8 @@ SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     AskResponse,
     SearchPassage,
     SearchResponse,
+    RewriteRequest,
+    RewriteResponse,
     Filters,
     Versions,
     SearchHit,
