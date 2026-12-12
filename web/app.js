@@ -28,10 +28,22 @@ function clear(node) {
 
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-// PDF text keeps the printed line breaks. Join single breaks into spaces and keep
-// paragraph breaks. The length does not change, so character offsets still hold.
+// PDF text keeps the printed line breaks and has no blank lines between paragraphs.
+// Join a break into a space only inside running text: keep it after a short line
+// (a heading, the bench, the end of a paragraph) and before a numbered paragraph or
+// "(i)"-style item. One character for one, so character offsets still hold.
+const PARA_START = /^\s*(\d+(\.\d+)*\.\s|\(([a-z]{1,4}|\d{1,3})\)\s|HELD\b|\[)/i;
+
 function reflow(text) {
-  return (text || "").replace(/([^\n])\n(?=[^\n])/g, "$1 ");
+  const lines = (text || "").split("\n");
+  let out = lines[0];
+  for (let i = 1; i < lines.length; i++) {
+    const prev = lines[i - 1].trim();
+    const next = lines[i];
+    const join = prev.length >= 33 && next.trim() !== "" && !PARA_START.test(next);
+    out += (join ? " " : "\n") + next;
+  }
+  return out;
 }
 
 // --- theme -------------------------------------------------------------------------------
