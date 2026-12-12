@@ -5,26 +5,39 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Nyaya Search</title>
+  <script>
+    // Apply a saved theme before the first paint.
+    try {
+      var t = localStorage.getItem("nyaya-theme");
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    } catch (_) {}
+  </script>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header class="masthead">
-    <div class="masthead-inner">
-      <a class="brand" href="/">
-        <span class="brand-mark" aria-hidden="true">§</span>
-        <span>Nyaya Search</span>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="Nyaya Search, home">
+        <span class="seal" aria-hidden="true">&sect;</span>
+        <span class="brand-name">Nyaya Search</span>
       </a>
-      <span class="tagline">Supreme Court of India judgments, answered with checked citations</span>
-      <span id="index-version" class="index-version" hidden></span>
+      <span id="index-version" class="index-version" title="Search index in use" hidden></span>
+      <button id="theme-toggle" class="theme-toggle" type="button" aria-pressed="false">
+        <span class="theme-glyph" aria-hidden="true">&#x25D0;</span>
+        <span>Dark theme</span>
+      </button>
     </div>
   </header>
 
-  <section id="notices" class="notices" aria-label="Notices">
-    <ul id="notice-list"></ul>
-  </section>
+  <main id="main">
+    <section id="ask-view" class="ask-view">
+      <div class="hero" id="hero">
+        <h1 class="hero-title">Ask the judgments of the Supreme Court of India.</h1>
+        <p class="hero-lede">Each sentence of the answer quotes a passage from a reported judgment, and the quote is checked word for word before you see it.</p>
+      </div>
 
-  <main>
-    <section id="ask-view">
       <form id="ask-form" class="ask-form" autocomplete="off">
         <label for="question" class="visually-hidden">Question</label>
         <textarea id="question" name="question" rows="2" required
@@ -32,7 +45,10 @@
 
         <div class="form-row">
           <details id="filters" class="filters">
-            <summary>Filters <span id="filter-count" class="filter-count" hidden></span></summary>
+            <summary>
+              <span>Filters</span>
+              <span id="filter-count" class="filter-count" hidden></span>
+            </summary>
             <div class="filter-grid">
               <label>Year from
                 <input id="year_from" name="year_from" type="number" inputmode="numeric" min="1950" max="2100" step="1" placeholder="2010">
@@ -41,7 +57,7 @@
                 <input id="year_to" name="year_to" type="number" inputmode="numeric" min="1950" max="2100" step="1" placeholder="2026">
               </label>
               <label class="wide">Act
-                <input id="act" name="act" type="text" list="act-names" placeholder="e.g. Code of Criminal Procedure, 1973">
+                <input id="act" name="act" type="text" list="act-names" placeholder="Code of Criminal Procedure, 1973">
               </label>
               <label>Outcome
                 <select id="outcome" name="outcome">
@@ -55,9 +71,9 @@
                 </select>
               </label>
               <label>Judge
-                <input id="judge" name="judge" type="text" placeholder="e.g. Abhay S. Oka">
+                <input id="judge" name="judge" type="text" placeholder="Abhay S. Oka">
               </label>
-              <button id="clear-filters" class="link-button" type="button">Clear filters</button>
+              <button id="clear-filters" class="text-button" type="button">Clear filters</button>
             </div>
             <datalist id="act-names">
               <option value="Constitution of India"></option>
@@ -87,48 +103,64 @@
         </div>
       </form>
 
-      <div id="examples" class="examples">
-        <span class="examples-label">Try</span>
-        <button type="button" class="example" data-q="When can a court quash an FIR in a dispute that is essentially civil?">Quashing an FIR in a civil dispute</button>
-        <button type="button" class="example" data-q="Is the right to a speedy trial part of Article 21?">Speedy trial and Article 21</button>
-        <button type="button" class="example" data-q="2025 INSC 31">2025 INSC 31</button>
-      </div>
-
       <p id="form-error" class="form-error" role="alert" hidden></p>
 
-      <div id="results" class="results" hidden>
-        <section id="answer-panel" class="panel answer-panel" aria-labelledby="answer-heading" aria-live="polite">
-          <h2 id="answer-heading" class="panel-title">Answer</h2>
-          <div id="answer"></div>
-        </section>
-        <section id="sources-panel" class="panel sources-panel" aria-labelledby="sources-heading">
-          <div class="panel-head">
-            <h2 id="sources-heading" class="panel-title">Sources</h2>
-            <span id="sources-meta" class="panel-meta"></span>
-          </div>
-          <div id="sources"></div>
-        </section>
+      <section id="notices" class="notices" aria-label="Before you rely on an answer">
+        <ul id="notice-list"></ul>
+      </section>
+
+      <div id="examples" class="examples">
+        <h2 class="section-title">Try a question</h2>
+        <ul class="example-list">
+          <li><button type="button" class="example" data-q="When can a court quash an FIR in a dispute that is essentially civil?">When can a court quash an FIR in a dispute that is essentially civil?</button></li>
+          <li><button type="button" class="example" data-q="Is the right to a speedy trial part of Article 21?">Is the right to a speedy trial part of Article 21?</button></li>
+          <li><button type="button" class="example" data-q="2025 INSC 31">2025 INSC 31 <span class="example-note">finds a judgment by its citation</span></button></li>
+        </ul>
       </div>
 
-      <section id="about" class="about">
-        <h2>How answers are checked</h2>
-        <ol>
+      <div id="results" class="results" hidden>
+        <h1 id="question-title" class="question-title" tabindex="-1"></h1>
+        <p id="applied-filters" class="applied-filters" hidden></p>
+
+        <div class="tabs" role="tablist" aria-label="Results">
+          <button id="tab-answer" class="tab" type="button" role="tab" aria-selected="true" aria-controls="answer-panel">Answer</button>
+          <button id="tab-sources" class="tab" type="button" role="tab" aria-selected="false" aria-controls="sources-panel">Sources <span id="tab-sources-count"></span></button>
+        </div>
+
+        <div class="results-grid" data-tab="answer">
+          <section id="answer-panel" class="answer-panel" role="tabpanel" aria-labelledby="answer-heading" aria-live="polite">
+            <h2 id="answer-heading" class="section-title">Answer</h2>
+            <div id="answer"></div>
+          </section>
+          <section id="sources-panel" class="sources-panel" role="tabpanel" aria-labelledby="sources-heading">
+            <div class="sources-head">
+              <h2 id="sources-heading" class="section-title">Sources</h2>
+              <span id="sources-meta" class="sources-meta"></span>
+            </div>
+            <div id="sources"></div>
+          </section>
+        </div>
+      </div>
+
+      <section id="about" class="about" aria-labelledby="about-heading">
+        <h2 id="about-heading" class="section-title">How an answer is checked</h2>
+        <ol class="steps">
           <li><strong>Search.</strong> Keyword and vector search over paragraph-level passages, fused and reranked.</li>
-          <li><strong>Answer.</strong> A language model writes sentences that each cite a passage and quote it.</li>
+          <li><strong>Write.</strong> A language model writes sentences that each cite a passage and quote it.</li>
           <li><strong>Check.</strong> Code confirms that every quote appears word for word in the cited passage. Sentences that fail are hidden.</li>
           <li><strong>Refuse.</strong> When no passage scores above the threshold, the page says so instead of guessing.</li>
         </ol>
       </section>
     </section>
 
-    <section id="judgment-view" hidden>
-      <p><a class="back-link" href="/">&larr; Back to search</a></p>
+    <section id="judgment-view" class="judgment-view" hidden>
+      <p><a id="back-link" class="back-link" href="/">Back to search</a></p>
       <div id="judgment"></div>
     </section>
   </main>
 
   <footer class="footer">
-    Judgments: Indian Supreme Court Judgments (AWS Open Data), CC BY 4.0. Not legal advice.
+    <p>Judgments from the Indian Supreme Court Judgments dataset (AWS Open Data), CC BY 4.0. Nyaya Search does not give legal advice.</p>
   </footer>
 
   <script src="/app.js"></script>
