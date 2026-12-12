@@ -40,7 +40,7 @@ from typing import Any, Protocol
 from nyaya.answer.citation_check import FindCitations, check
 from nyaya.answer.llm_client import JSONCompleter, LLMBadJSON, LLMUnavailable, generate_answer
 from nyaya.answer.notices import notices
-from nyaya.answer.prompt import Passage, build_prompt
+from nyaya.answer.prompt import Passage, build_prompt, load_template
 from nyaya.config import Settings
 from nyaya.contracts import (
     AskRequest,
@@ -50,6 +50,8 @@ from nyaya.contracts import (
     Filters,
     JudgmentRecord,
     PassageRef,
+    RewriteRequest,
+    RewriteResponse,
     Route,
     SearchHit,
     SearchPassage,
@@ -646,6 +648,55 @@ def search(
     except Exception:
         log.exception("search %s failed", run.request_id)
         return run.respond_search(Status.ERROR, passages_note=NOTE_ERROR)
+
+
+NOTE_REWRITE_CITATION = "a citation is searched as written"
+NOTE_REWRITE_UNAVAILABLE = "kept your words (the language model is unavailable)"
+NOTE_REWRITE_INVALID = "kept your words (the rewrite was not usable)"
+
+
+def rewrite(request: RewriteRequest, deps: Deps) -> RewriteResponse:
+    """The legal research question for an everyday one (POST /rewrite).
+
+    One LLM call with prompts/<rewrite.prompt>.md. It never fails the request:
+    a citation, a missing or failing LLM, or an unusable reply (empty, not one
+    line, longer than `rewrite.max_chars`) gives back the question unchanged,
+    with `note` saying why. No trace is written; /ask traces the question it gets.
+    """
+    started = deps.clock()
+    question = request.question.strip()
+    cfg = deps.settings.rewrite
+
+    def respond(legal: str, note: str | None = None) -> RewriteResponse:
+        return RewriteResponse(
+            question=question,
+            legal_question=legal,
+            rewritten=legal != question,
+            note=note,
+            timings_ms={"total": round((deps.clock() - started) * 1000, 3)},
+        )
+
+    if deps.route(question) is Route.CITATION_LOOKUP:
+        return respond(question, NOTE_REWRITE_CITATION)
+    if deps.llm is None:
+        return respond(question, NOTE_REWRITE_UNAVAILABLE)
+    template = load_template(cfg.prompt)
+    user = template.user.replace("{{question}}", question)
+    try:
+        reply = deps.llm.complete_json(template.system, user, cfg.timeout_s)
+    except LLMUnavailable:
+        log.warning("rewrite: LLM unavailable", exc_info=True)
+        return respond(question, NOTE_REWRITE_UNAVAILABLE)
+    except LLMBadJSON:
+        log.warning("rewrite: bad JSON", exc_info=True)
+        return respond(question, NOTE_REWRITE_INVALID)
+    legal = reply.get("legal_question")
+    if not isinstance(legal, str):
+        return respond(question, NOTE_REWRITE_INVALID)
+    legal = " ".join(legal.split())
+    if not legal or len(legal) > cfg.max_chars:
+        return respond(question, NOTE_REWRITE_INVALID)
+    return respond(legal)
 
 
 def error_response(

@@ -40,10 +40,15 @@
 
       <form id="ask-form" class="ask-form" autocomplete="off">
         <label for="question" class="visually-hidden">Question</label>
-        <textarea id="question" name="question" rows="2" required
+        <textarea id="question" name="question" rows="1" required
           placeholder="Ask a research question, or type a citation such as 2025 INSC 31"></textarea>
 
         <div class="form-row">
+          <button id="plain-toggle" class="plain-toggle" type="button" role="switch" aria-checked="false"
+            title="Turns an everyday question into a legal research question before searching">
+            <span class="switch" aria-hidden="true"></span>
+            <span>I&rsquo;m not a lawyer</span>
+          </button>
           <details id="filters" class="filters">
             <summary>
               <span>Filters</span>
@@ -121,6 +126,7 @@
       <div id="results" class="results" hidden>
         <h1 id="question-title" class="question-title" tabindex="-1"></h1>
         <p id="applied-filters" class="applied-filters" hidden></p>
+        <div id="searched-as" class="searched-as" hidden></div>
 
         <div class="tabs" role="tablist" aria-label="Results">
           <button id="tab-answer" class="tab" type="button" role="tab" aria-selected="true" aria-controls="answer-panel">Answer</button>

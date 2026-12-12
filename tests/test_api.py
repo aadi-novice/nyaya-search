@@ -27,6 +27,8 @@ from nyaya.contracts import (
     JudgmentRecord,
     OpinionType,
     PassageRef,
+    RewriteRequest,
+    RewriteResponse,
     Route,
     SearchPassage,
     SearchResponse,
@@ -223,6 +225,19 @@ class FakeBackend:
             filters = request.filters.model_dump(exclude_none=True) if request.filters else {}
             return search_response(Status.NO_MATCH_WITH_FILTERS, filters_applied=filters)
         return SEARCHED
+
+    def rewrite(self, request: RewriteRequest) -> RewriteResponse:
+        if request.question == "slow":
+            self.release.wait(5)
+        if request.question == "boom":
+            raise RuntimeError("llm went away")
+        legal = "When can criminal proceedings in a civil dispute be quashed?"
+        return RewriteResponse(
+            question=request.question,
+            legal_question=legal,
+            rewritten=True,
+            timings_ms={"total": 1.0},
+        )
 
     def get_judgment(self, path: str) -> JudgmentRecord | None:
         return JUDGMENT if path == JUDGMENT.path else None
@@ -465,6 +480,37 @@ def test_judgment_link_from_a_browser_gets_the_page(client: TestClient) -> None:
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/html")
     assert "app.js" in r.text
+
+
+# --- POST /rewrite ---------------------------------------------------------------------
+
+
+def test_rewrite(client: TestClient) -> None:
+    r = client.post("/rewrite", json={"question": "my neighbour filed a police case over land"})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["question"] == "my neighbour filed a police case over land"
+    assert data["legal_question"].startswith("When can criminal proceedings")
+    assert data["rewritten"] is True and data["note"] is None
+
+
+@pytest.mark.parametrize(("question", "note"), [("boom", "failed"), ("slow", "no rewrite within")])
+def test_rewrite_failure_keeps_the_question(client: TestClient, question: str, note: str) -> None:
+    data = client.post("/rewrite", json={"question": question}).json()
+    assert data["legal_question"] == question and data["rewritten"] is False
+    assert note in data["note"]
+
+
+def test_rewrite_rejects_an_empty_question(client: TestClient) -> None:
+    assert client.post("/rewrite", json={"question": ""}).status_code == 422
+
+
+def test_page_rewrites_before_it_searches() -> None:
+    """Plain-language mode: /rewrite first, then /search and /ask on its legal question."""
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    start = js.index("async function onSubmit")
+    body = js[start : js.index("\n}\n", start)]
+    assert 0 <= body.index('post("/rewrite"') < body.index('post("/search"')
 
 
 # --- GET /health and the static page --------------------------------------------------

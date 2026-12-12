@@ -3,6 +3,8 @@
 Endpoints:
     POST /ask                                AskRequest -> AskResponse
     POST /search                             AskRequest -> SearchResponse (no LLM)
+    POST /rewrite                            RewriteRequest -> RewriteResponse (one LLM
+                                             call; the page's "Plain language" switch)
     GET  /judgment/{path}?highlight=chunk_id JudgmentRecord + the chunk's span
     GET  /health                             active version, models, fallback
     /                                        the static page in web/
@@ -39,6 +41,8 @@ from nyaya.contracts import (
     AskResponse,
     ChunkRecord,
     JudgmentRecord,
+    RewriteRequest,
+    RewriteResponse,
     Route,
     SearchResponse,
     Status,
@@ -60,6 +64,7 @@ class Backend(Protocol):
 
     def ask(self, request: AskRequest) -> AskResponse: ...
     def search(self, request: AskRequest) -> SearchResponse: ...
+    def rewrite(self, request: RewriteRequest) -> RewriteResponse: ...
     def get_judgment(self, path: str) -> JudgmentRecord | None: ...
     def get_chunk(self, chunk_id: str) -> ChunkRecord | None: ...
     def health(self) -> dict[str, Any]: ...
@@ -94,6 +99,9 @@ class PipelineBackend:
 
     def search(self, request: AskRequest) -> SearchResponse:
         return self._pipeline.search(request, self.deps)
+
+    def rewrite(self, request: RewriteRequest) -> RewriteResponse:
+        return self._pipeline.rewrite(request, self.deps)
 
     def get_judgment(self, path: str) -> JudgmentRecord | None:
         return self.deps.engine.get_judgment(path)
@@ -208,6 +216,27 @@ def create_app(
         elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
         return SearchResponse(
             **_error_fields(backend, settings, uuid.uuid4().hex, request, notice, elapsed_ms)
+        )
+
+    @app.post("/rewrite", response_model=RewriteResponse)
+    async def rewrite(request: RewriteRequest) -> RewriteResponse:
+        # The page's "Plain language" switch. Never an error: on a timeout or a
+        # failure the question comes back unchanged and the page searches it as typed.
+        started = time.perf_counter()
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(backend.rewrite, request), timeout_s)
+        except TimeoutError:
+            note = f"kept your words (no rewrite within {timeout_s:g} s)"
+        except Exception:
+            log.exception("rewrite failed")
+            note = "kept your words (the rewrite failed)"
+        question = request.question.strip()
+        return RewriteResponse(
+            question=question,
+            legal_question=question,
+            rewritten=False,
+            note=note,
+            timings_ms={"total": round((time.perf_counter() - started) * 1000, 1)},
         )
 
     @app.get("/judgment/{path:path}", response_model=None)

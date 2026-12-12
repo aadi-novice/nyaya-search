@@ -518,28 +518,35 @@ function renderResponse(data, haveSources) {
   return out;
 }
 
-// --- waiting: two real stages -----------------------------------------------------------------
+// --- waiting: the real stages -----------------------------------------------------------------
 
-const STAGES = [
-  { idle: "Find passages", running: "Finding passages" },
-  { idle: "Write the answer and check each quote", running: "Writing the answer and checking each quote" },
-];
+const STAGES = {
+  rewrite: { idle: "Turn your question into a legal question", running: "Turning your question into a legal question" },
+  search: { idle: "Find passages", running: "Finding passages" },
+  answer: { idle: "Write the answer and check each quote", running: "Writing the answer and checking each quote" },
+};
 
-function renderPending() {
+function renderPending(keys) {
   return el("div", { className: "pending" }, [
-    el("ol", { className: "stages", id: "stages" }, STAGES.map((s) =>
-      el("li", { className: "stage" }, [el("span", { text: s.idle }), " ", el("span", { className: "stage-time" })]))),
+    el("ol", { className: "stages", id: "stages" }, keys.map((k) =>
+      el("li", { className: "stage", "data-stage": k }, [
+        el("span", { text: STAGES[k].idle }), " ", el("span", { className: "stage-time" }),
+      ]))),
     ...[1, 2, 3, 4, 5].map(() => el("div", { className: "skeleton" })),
   ]);
 }
 
-// state: "running" | "done"; note: shown after the label when done.
-function setStage(i, state, note) {
+function stageItem(key) {
   const list = $("stages");
-  if (!list) return;
-  const li = list.children[i];
+  return list ? list.querySelector('[data-stage="' + key + '"]') : null;
+}
+
+// state: "running" | "done"; note: shown in place of the label when done.
+function setStage(key, state, note) {
+  const li = stageItem(key);
+  if (!li) return;
   li.className = "stage " + state;
-  li.firstChild.textContent = state === "running" ? STAGES[i].running : (note || STAGES[i].idle);
+  li.firstChild.textContent = state === "running" ? STAGES[key].running : (note || STAGES[key].idle);
   if (state === "done") li.lastChild.textContent = "";
 }
 
@@ -590,8 +597,8 @@ function setBusy(busy, label, stage) {
     const tick = () => {
       const s = Math.floor((Date.now() - start) / 1000);
       $("progress-text").textContent = label + (s ? ", " + s + " s" : "");
-      const list = $("stages");
-      if (list && stage !== undefined) list.children[stage].lastChild.textContent = s ? s + " s" : "";
+      const li = stage ? stageItem(stage) : null;
+      if (li) li.lastChild.textContent = s ? s + " s" : "";
     };
     tick();
     progressTimer = setInterval(tick, 500);
@@ -619,8 +626,76 @@ async function post(path, body, signal) {
 
 let inflight = null;
 
+// --- plain language ("I'm not a lawyer") -------------------------------------------------
+// On: /rewrite turns the question into a legal research question first, and
+// /search and /ask run on that. Off by default. The URL's plain=1 wins over the
+// choice remembered in this browser, so a shared link repeats the same search.
+
+let plainMode = false;
+let keepWordsOnce = false; // "Search your exact words instead": skip one rewrite
+
+function setPlain(on, remember) {
+  plainMode = on;
+  $("plain-toggle").setAttribute("aria-checked", String(on));
+  if (remember) {
+    try { localStorage.setItem("nyaya-plain", on ? "1" : "0"); } catch (_) { /* private mode */ }
+  }
+}
+
+function initialPlain() {
+  const p = new URLSearchParams(location.search).get("plain");
+  if (p === "1" || p === "0") return p === "1";
+  try { return localStorage.getItem("nyaya-plain") === "1"; } catch (_) { return false; }
+}
+
+function renderSearchedAs(rw) {
+  const box = $("searched-as");
+  clear(box);
+  if (!rw) {
+    box.hidden = true;
+    return;
+  }
+  const lines = [];
+  if (rw.rewritten) {
+    lines.push(el("p", { className: "searched-line" }, [
+      el("span", { className: "searched-label", text: "Searched as " }),
+      el("q", { text: rw.legal_question }),
+    ]));
+    const again = el("button", { type: "button", className: "text-button", text: "Search your exact words instead" });
+    again.addEventListener("click", () => {
+      keepWordsOnce = true;
+      $("ask-form").requestSubmit();
+    });
+    lines.push(el("p", { className: "searched-actions" }, [again]));
+  } else {
+    lines.push(el("p", { className: "searched-line", text: "Searched as you wrote it" + (rw.note ? ": " + rw.note : "") + "." }));
+  }
+  lines.push(el("p", { className: "searched-note", text:
+    "This shows what Supreme Court judgments say. It does not tell you what applies to your situation; for that, ask a lawyer." }));
+  box.append(...lines);
+  box.hidden = false;
+}
+
+// --- the question box grows with its text ------------------------------------------------
+
+const growsBySelf = typeof CSS !== "undefined" && CSS.supports && CSS.supports("field-sizing", "content");
+
+function autoGrow() {
+  if (growsBySelf) return;
+  const t = $("question");
+  t.style.height = "auto";
+  const max = Math.round(window.innerHeight * 0.4);
+  t.style.height = Math.min(t.scrollHeight + 2, max) + "px";
+}
+
+function setQuestion(text) {
+  $("question").value = text;
+  autoGrow();
+}
+
 function showQuestion(question, filters) {
   document.body.classList.add("has-results");
+  autoGrow();
   $("results").hidden = false;
   $("question-title").textContent = question;
   document.title = question + " — Nyaya Search";
@@ -636,43 +711,59 @@ async function onSubmit(event) {
   const body = { question };
   const filters = readFilters();
   if (filters) body.filters = filters;
+  const rewriteFirst = plainMode && !keepWordsOnce;
+  keepWordsOnce = false;
 
   if (inflight) inflight.abort();
   const controller = new AbortController();
   inflight = controller;
   const url = new URL(location.href);
   url.searchParams.set("q", question);
+  if (plainMode) url.searchParams.set("plain", "1");
+  else url.searchParams.delete("plain");
   history.replaceState(null, "", url);
 
   showError("");
   showQuestion(question, filters);
+  renderSearchedAs(null);
   clear($("answer"));
   clear($("sources"));
   sources.clear();
   $("sources-meta").textContent = "";
   setSourceCount(0);
   $("sources").append(el("div", { className: "pending" }, [1, 2, 3].map(() => el("div", { className: "skeleton" }))));
-  $("answer").append(renderPending());
+  $("answer").append(renderPending(rewriteFirst ? ["rewrite", "search", "answer"] : ["search", "answer"]));
 
   try {
+    // 0. plain language: the legal research question to search with (one LLM call)
+    if (rewriteFirst) {
+      setStage("rewrite", "running");
+      setBusy(true, "Rewriting your question", "rewrite");
+      const rw = await post("/rewrite", { question }, controller.signal);
+      if (rw.aborted) return;
+      const result = rw.data || { question, legal_question: question, rewritten: false, note: "kept your words (" + rw.error + ")" };
+      body.question = result.legal_question;
+      renderSearchedAs(result);
+      setStage("rewrite", "done", result.rewritten ? "Rewrote it as a legal question" : "Kept your words");
+    }
     // 1. the ranked passages, no LLM
-    setStage(0, "running");
-    setBusy(true, "Finding passages", 0);
+    setStage("search", "running");
+    setBusy(true, "Finding passages", "search");
     const s = await post("/search", body, controller.signal);
     if (s.aborted) return;
     if (s.data) {
       renderNotices(s.data.notices);
       renderSources(s.data);
       const n = s.data.passages.length;
-      setStage(0, "done", n ? "Found " + n + " passage" + (n === 1 ? "" : "s") : "No passages found");
+      setStage("search", "done", n ? "Found " + n + " passage" + (n === 1 ? "" : "s") : "No passages found");
     } else {
       clear($("sources"));
       $("sources").append(el("p", { className: "status-banner", text: s.error }));
-      setStage(0, "done", "Passage search failed");
+      setStage("search", "done", "Passage search failed");
     }
     // 2. the written answer, checked quote by quote
-    setStage(1, "running");
-    setBusy(true, "Writing a checked answer", 1);
+    setStage("answer", "running");
+    setBusy(true, "Writing a checked answer", "answer");
     const a = await post("/ask", body, controller.signal);
     if (a.aborted) return;
     clear($("answer"));
@@ -786,6 +877,10 @@ if (location.pathname.startsWith("/judgment/")) {
 } else {
   const form = $("ask-form");
   form.addEventListener("submit", onSubmit);
+  setPlain(initialPlain(), false);
+  $("plain-toggle").addEventListener("click", () => setPlain(!plainMode, true));
+  $("question").addEventListener("input", autoGrow);
+  window.addEventListener("resize", autoGrow);
   $("question").addEventListener("keydown", (e) => {
     // Enter submits; Shift+Enter adds a line.
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -801,13 +896,14 @@ if (location.pathname.startsWith("/judgment/")) {
   $("tab-sources").addEventListener("click", () => selectTab("sources"));
   for (const b of document.querySelectorAll(".example")) {
     b.addEventListener("click", () => {
-      $("question").value = b.dataset.q;
+      setQuestion(b.dataset.q);
       form.requestSubmit();
     });
   }
   const q = new URLSearchParams(location.search).get("q");
   if (q) {
-    $("question").value = q;
+    setQuestion(q);
     form.requestSubmit();
   }
+  autoGrow();
 }

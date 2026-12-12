@@ -801,6 +801,67 @@
       "title": "PassageRef",
       "type": "object"
     },
+    "RewriteRequest": {
+      "additionalProperties": false,
+      "description": "POST /rewrite: a question in everyday words (the page's \"Plain language\" switch).",
+      "properties": {
+        "question": {
+          "minLength": 1,
+          "title": "Question",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "title": "RewriteRequest",
+      "type": "object"
+    },
+    "RewriteResponse": {
+      "additionalProperties": false,
+      "description": "The legal research question to search with.\n\n`rewritten` is false when `legal_question` is the original text: the question\nwas already a legal question or a citation, or the LLM was unavailable or\ngave an unusable reply (`note` then says why).",
+      "properties": {
+        "legal_question": {
+          "title": "Legal Question",
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "question": {
+          "title": "Question",
+          "type": "string"
+        },
+        "rewritten": {
+          "title": "Rewritten",
+          "type": "boolean"
+        },
+        "timings_ms": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Timings Ms",
+          "type": "object"
+        }
+      },
+      "required": [
+        "question",
+        "legal_question",
+        "rewritten",
+        "timings_ms"
+      ],
+      "title": "RewriteResponse",
+      "type": "object"
+    },
     "Route": {
       "enum": [
         "citation_lookup",
