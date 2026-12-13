@@ -438,6 +438,7 @@ def test_push_kernel_and_download(tmp_path, settings):
         '"BAAI/bge-m3"' in api.pushed["source"]
         and '"--batch",\n        "8"' in api.pushed["source"]
     )
+    assert '"--gpus",\n        "2"' in api.pushed["source"]  # both T4s by default
     assert push.download(api, "someone/nyaya-search-embed", tmp_path / "o") == ["a.npy", "b.txt"]
 
 
@@ -488,3 +489,109 @@ def test_bge_m3_can_be_the_configured_model(settings):
     p = enc.embed_profile(s)
     assert (p.model, p.query_prefix, p.padding_side) == ("BAAI/bge-m3", "", "right")
     assert [x.model for x in enc.embed_profiles(s)] == ["BAAI/bge-m3"]
+
+
+# --- two GPUs: years split over worker processes ------------------------------------
+
+
+def test_split_years_balances_chunk_counts():
+    sizes = {1970: 100, 1980: 300, 1990: 250, 2000: 200, 2005: 150}
+    groups = ec.split_years(sizes, 2)
+    assert sorted(y for g in groups for y in g) == sorted(sizes)
+    totals = sorted(sum(sizes[y] for y in g) for g in groups)
+    assert totals[1] - totals[0] <= min(sizes.values())  # within one small year
+    assert ec.split_years({2025: 5}, 2) == [[2025]]  # never an empty group
+
+
+def test_worker_argv_gives_each_worker_its_gpu_and_years(tmp_path):
+    args = ec.build_parser().parse_args(["--model", "m", "--revision", "r", "--dim", "4"])
+    a0 = ec.worker_argv(args, tmp_path, tmp_path / "o", [1970, 1971], 0)
+    a1 = ec.worker_argv(args, tmp_path, tmp_path / "o", [1980], 1)
+    p0, p1 = ec.build_parser().parse_args(a0), ec.build_parser().parse_args(a1)
+    assert (p0.device, p0.years, p0.gpus, p0.no_reference) == ("cuda:0", "1970,1971", 1, False)
+    assert (p1.device, p1.years, p1.report, p1.no_reference) == (
+        "cuda:1",
+        "1980",
+        "embed_report_gpu1.json",
+        True,
+    )
+
+
+class _Done:
+    exitcode = 0
+
+    def join(self):
+        pass
+
+
+def _two_years(tmp_path):
+    a = [c.model_copy(update={"chunk_id": c.chunk_id.replace("2025", "1980")}) for c in CHUNKS]
+    write_chunks(tmp_path / "chunks" / "1980.jsonl", a)
+    write_chunks(tmp_path / "chunks" / "2025.jsonl")
+
+
+def test_run_parallel_splits_years_and_merges_reports(tmp_path, monkeypatch):
+    _two_years(tmp_path)
+    monkeypatch.setattr(ec, "prefetch_model", lambda *a: None)
+    started = []
+
+    def start(argv):  # run the worker in-process, on the CPU, with the fake model
+        started.append(argv)
+        args = ec.build_parser().parse_args(argv)
+        args.device = "cpu"
+        ec.run(args, model_loader=lambda *a: FakeST(), count_tokens=len)
+        return _Done()
+
+    args = ec.build_parser().parse_args(
+        [
+            *("--model", "m", "--dim", str(DIM), "--input", str(tmp_path)),
+            "--gpus",
+            "2",
+            "--output",
+            str(tmp_path / "o"),
+        ]
+    )
+    clock = iter([0.0, 10.0])
+    rep = ec.run_parallel(args, start=start, gpus_found=lambda: 2, clock=lambda: next(clock))
+    assert len(started) == 2
+    assert {ec.build_parser().parse_args(a).years for a in started} == {"1980", "2025"}
+    out = tmp_path / "o" / "m"
+    assert (out / "vectors" / "1980.npy").exists() and (out / "vectors" / "2025.npy").exists()
+    assert (out / "vectors" / "reference" / "passages.json").exists()
+    assert rep["gpus"] == 2 and rep["chunks"] == 2 * len(CHUNKS)
+    assert rep["seconds"] == 10.0 and rep["chunks_per_s"] == round(2 * len(CHUNKS) / 10, 2)
+    assert set(rep["years"]) == {"1980", "2025"} and len(rep["per_gpu"]) == 2
+    assert json.loads((out / "embed_report.json").read_text("utf-8"))["gpus"] == 2
+
+
+def test_run_parallel_falls_back_to_one_worker(tmp_path, monkeypatch):
+    _two_years(tmp_path)
+    seen = []
+    real_run = ec.run
+    monkeypatch.setattr(ec, "run", lambda a, **kw: seen.append(a.gpus) or {"ok": 1})
+    args = ec.build_parser().parse_args(
+        ["--model", "m", "--dim", "4", "--input", str(tmp_path), "--gpus", "2"]
+    )
+    assert real_run is not ec.run
+    assert ec.run_parallel(args, start=None, gpus_found=lambda: 1) == {"ok": 1}
+    assert seen == [1]
+
+
+def test_run_parallel_stops_when_a_worker_fails(tmp_path, monkeypatch):
+    _two_years(tmp_path)
+    monkeypatch.setattr(ec, "prefetch_model", lambda *a: None)
+
+    class Failed(_Done):
+        exitcode = 1
+
+    args = ec.build_parser().parse_args(
+        [
+            *("--model", "m", "--dim", "4", "--input", str(tmp_path)),
+            "--gpus",
+            "2",
+            "--output",
+            str(tmp_path / "o"),
+        ]
+    )
+    with pytest.raises(SystemExit, match="workers"):
+        ec.run_parallel(args, start=lambda argv: Failed(), gpus_found=lambda: 2)

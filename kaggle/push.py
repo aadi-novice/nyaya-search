@@ -232,6 +232,8 @@ def push_kernel(api: Any, owner: str, args: argparse.Namespace, settings: Any) -
         extra += ["--batch", str(args.batch)]
     if args.token_budget:
         extra += ["--token-budget", str(args.token_budget)]
+    if args.gpus and args.gpus > 1:
+        extra += ["--gpus", str(args.gpus)]
     runs = kernel_runs(settings, args.model, extra)
     ref = f"{owner}/{args.slug}"
     with tempfile.TemporaryDirectory(prefix="nyaya-kaggle-kn-") as tmp:
@@ -313,6 +315,12 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("--batch", type=int, default=None)
     k.add_argument("--token-budget", type=int, default=None)
     k.add_argument("--machine", default=DEFAULT_MACHINE, help="Kaggle machine shape")
+    k.add_argument(
+        "--gpus",
+        type=int,
+        default=2,
+        help="split the years over this many GPUs (Kaggle's T4 machine has two; default 2)",
+    )
     k.add_argument("--timeout", default=None, help="session timeout in seconds")
 
     s = sub.add_parser("status", help="print a kernel's status")

@@ -151,6 +151,42 @@ def find_chunk_files(root: Path, years: Sequence[int] | None) -> dict[int, Path]
     return dict(sorted(found.items()))
 
 
+def count_chunks(path: Path) -> int:
+    with path.open(encoding="utf-8") as f:
+        return sum(1 for line in f if line.strip())
+
+
+def split_years(sizes: dict[int, int], n: int) -> list[list[int]]:
+    """Years in at most n groups of about equal chunk counts (largest year first)."""
+    groups: list[list[int]] = [[] for _ in range(max(n, 1))]
+    totals = [0] * len(groups)
+    for year in sorted(sizes, key=lambda y: (-sizes[y], y)):
+        i = totals.index(min(totals))
+        groups[i].append(year)
+        totals[i] += sizes[year]
+    return [sorted(g) for g in groups if g]
+
+
+def gpu_count() -> int:
+    """GPUs `nvidia-smi -L` lists (0 without it). Does not initialise CUDA, so fork stays safe."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "-L"], capture_output=True, text=True, check=True, timeout=30
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    return sum(1 for line in out.splitlines() if line.startswith("GPU "))
+
+
+def prefetch_model(model: str, revision: str) -> None:
+    """Download the weights once, so parallel workers don't race on the Hugging Face cache."""
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        return
+    snapshot_download(model, revision=revision or None)
+
+
 def reference_indexes(n: int, count: int = REFERENCE_COUNT) -> list[int]:
     """`count` row indexes spread evenly over n rows (fewer if n is small)."""
     if n <= count:
@@ -340,6 +376,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--device", default="cuda")
     p.add_argument(
+        "--gpus",
+        type=int,
+        default=1,
+        help="split the years over this many GPUs, one worker each (capped by GPUs found)",
+    )
+    p.add_argument(
+        "--no-reference", action="store_true", help="skip vectors/reference (set on workers 2..n)"
+    )
+    p.add_argument("--report", default="embed_report.json", help="report file name")
+    p.add_argument(
         "--pip",
         action="append",
         default=[],
@@ -367,6 +413,8 @@ def parse_years(text: str) -> list[int] | None:
 
 def run(args: argparse.Namespace, *, model_loader: Any = None, count_tokens: Any = None) -> dict:
     """Embed every chunks file for one model; returns the run report."""
+    if args.gpus > 1 and model_loader is None:
+        return run_parallel(args)
     years = parse_years(args.years)
     root = args.input or KAGGLE_INPUT
     out = (args.output or KAGGLE_WORKING) / model_dir_name(args.model)
@@ -414,7 +462,7 @@ def run(args: argparse.Namespace, *, model_loader: Any = None, count_tokens: Any
         stamp = write_year(
             out, year, ids, texts, vecs, model=args.model, revision=args.revision, dim=args.dim
         )
-        if not reference_done:
+        if not reference_done and not args.no_reference:
             write_reference(out, raw, vecs)
             reference_done = True
         total_n += len(ids)
@@ -431,7 +479,7 @@ def run(args: argparse.Namespace, *, model_loader: Any = None, count_tokens: Any
     if cuda is not None:
         report["peak_vram_allocated_gb"] = round(cuda.max_memory_allocated() / 2**30, 2)
         report["peak_vram_reserved_gb"] = round(cuda.max_memory_reserved() / 2**30, 2)
-    save_json(out / "embed_report.json", report)
+    save_json(out / args.report, report)
     log.info("%s: %s", args.model, json.dumps({k: v for k, v in report.items() if k != "years"}))
     del st
     if cuda is not None:
@@ -439,6 +487,97 @@ def run(args: argparse.Namespace, *, model_loader: Any = None, count_tokens: Any
 
         gc.collect()
         cuda.empty_cache()
+    return report
+
+
+def worker_argv(
+    args: argparse.Namespace, root: Path, out: Path, years: Sequence[int], i: int
+) -> list[str]:
+    """One worker's arguments: its years, GPU i, its own report; only worker 0 writes reference."""
+    argv = ["--model", args.model, "--revision", args.revision, "--dim", str(args.dim)]
+    argv += ["--input", str(root), "--output", str(out), "--years", ",".join(map(str, years))]
+    argv += ["--batch", str(args.batch), "--token-budget", str(args.token_budget)]
+    argv += ["--device", f"cuda:{i}", "--gpus", "1", "--report", f"embed_report_gpu{i}.json"]
+    if i:
+        argv.append("--no-reference")
+    return argv
+
+
+def _worker(argv: list[str]) -> None:  # pragma: no cover - runs in a forked process
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    run(build_parser().parse_args(argv))
+
+
+def _fork_start(argv: list[str]) -> Any:  # pragma: no cover - needs fork and GPUs
+    # fork, not spawn: a Kaggle script kernel may have no __file__ to re-import
+    import multiprocessing
+
+    p = multiprocessing.get_context("fork").Process(target=_worker, args=(argv,))
+    p.start()
+    return p
+
+
+def merge_reports(reports: Sequence[dict], wall_s: float) -> dict:
+    """One embed_report.json from the workers' reports; speed is chunks over wall time."""
+    merged = {k: v for k, v in reports[0].items() if k not in ("years", "chunks", "seconds")}
+    merged["gpus"] = len(reports)
+    merged["years"] = {}
+    for r in reports:
+        merged["years"].update(r["years"])
+    merged["years"] = dict(sorted(merged["years"].items()))
+    merged["chunks"] = sum(r["chunks"] for r in reports)
+    merged["seconds"] = round(wall_s, 1)
+    merged["chunks_per_s"] = round(merged["chunks"] / wall_s, 2) if wall_s else None
+    merged["per_gpu"] = [
+        {"chunks": r["chunks"], "seconds": r["seconds"], "chunks_per_s": r["chunks_per_s"]}
+        for r in reports
+    ]
+    return merged
+
+
+def run_parallel(
+    args: argparse.Namespace,
+    *,
+    start: Any = None,
+    gpus_found: Any = gpu_count,
+    clock: Any = time.perf_counter,
+) -> dict:
+    """Split the years over the GPUs, one worker process each, then merge their reports.
+
+    Each worker writes its own years' files; the files are per year, so they never
+    collide. Falls back to one process when only one GPU or one year is there.
+    """
+    root = args.input or KAGGLE_INPUT
+    out_root = args.output or KAGGLE_WORKING
+    files = find_chunk_files(root, parse_years(args.years))
+    n = min(args.gpus, gpus_found(), len(files))
+    if n <= 1:
+        log.info(
+            "one worker (GPUs asked %d, found %d, years %d)", args.gpus, gpus_found(), len(files)
+        )
+        single = argparse.Namespace(**{**vars(args), "gpus": 1})
+        return run(single)
+    ensure_packages(args.pip)
+    prefetch_model(args.model, args.revision)
+    groups = split_years({y: count_chunks(p) for y, p in files.items()}, n)
+    log.info("%d workers: %s", len(groups), groups)
+    t0 = clock()
+    procs = [
+        (start or _fork_start)(worker_argv(args, root, out_root, g, i))
+        for i, g in enumerate(groups)
+    ]
+    for p in procs:
+        p.join()
+    failed = [i for i, p in enumerate(procs) if p.exitcode != 0]
+    if failed:
+        raise SystemExit(f"embedding workers {failed} failed; see the log above")
+    out = out_root / model_dir_name(args.model)
+    reports = [
+        json.loads((out / f"embed_report_gpu{i}.json").read_text()) for i in range(len(groups))
+    ]
+    report = merge_reports(reports, clock() - t0)
+    save_json(out / args.report, report)
+    log.info("%s: %s", args.model, json.dumps({k: v for k, v in report.items() if k != "years"}))
     return report
 
 
