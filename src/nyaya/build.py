@@ -11,6 +11,9 @@ Subcommands, run in this order (`run` does them all, skipping finished work):
     nyaya-build bm25 --version <name>          (re)build that BM25 keyword index alone
     nyaya-build activate --version <name>      runs the probe check first (GPU);
                                                --skip-probes to skip it
+    nyaya-build cited-backfill --version <name>
+                                               refill `cited_cases` of a loaded version
+                                               from judgments.clean_text (CPU only)
     nyaya-build run --years 2025 --version <name>
 
 `--years` takes `2025`, `2010-2026` or `2024,2025`. Years are decision years.
@@ -22,6 +25,7 @@ Build files (the layout `store/loader.py` reads):
     chunks/<year>.jsonl         one ChunkRecord per line
     links/<year>.parquet        from_chunk_id, to_chunk_id (Held links)
     refs/<year>.parquet         path, kind (act | keyword), value, value_norm
+    cited/<year>.parquet        the cited cases (nyaya.link.cited.CITED_COLUMNS)
     vectors/<year>.npy          float32 (n, embed.dim), rows in chunks file order
     vectors/<year>.ids.txt      the n chunk IDs, one per line
     aliases.parquet             alias_norm, kind, path, for every judgment built
@@ -125,6 +129,9 @@ class BuildPaths:
     def refs(self, year: int) -> Path:
         return self.year_file("refs", year, ".parquet")
 
+    def cited(self, year: int) -> Path:
+        return self.year_file("cited", year, ".parquet")
+
     def vectors(self, year: int) -> Path:
         return self.year_file("vectors", year, ".npy")
 
@@ -197,6 +204,7 @@ class DocResult:
     chunks: list[ChunkRecord] = field(default_factory=list)
     links: list[tuple[str, str]] = field(default_factory=list)
     refs: list[tuple[str, str, str, str]] = field(default_factory=list)
+    cited: list[tuple] = field(default_factory=list)
     skipped: list[tuple[str, str, str, str]] = field(default_factory=list)
     error: dict[str, Any] | None = None
     metrics: dict[str, Any] | None = None
@@ -283,7 +291,7 @@ class DocProcessor:
                 "error": f"{type(exc).__name__}: {exc}",
                 "traceback": traceback.format_exc(limit=8),
             }
-            res.chunks, res.links, res.refs, res.metrics = [], [], [], None
+            res.chunks, res.links, res.refs, res.cited, res.metrics = [], [], [], [], None
             res.judgment.update(clean_text=None, position_map=None, pages=None)
         finally:
             res.seconds = time.perf_counter() - t0
@@ -292,6 +300,7 @@ class DocProcessor:
     def _process(self, row: dict[str, Any], res: DocResult) -> str:
         from nyaya.chunk.chunker import chunk
         from nyaya.chunk.metrics import doc_metrics
+        from nyaya.link.cited import parse_cited
         from nyaya.link.linker import resolve_held_links
         from nyaya.parse.eras import classify_pdf, out_of_scope_reason_pdf
         from nyaya.parse.pdf_layout import parse
@@ -348,6 +357,7 @@ class DocProcessor:
             res.refs.append((res.path, "act", value, value_norm))
         for kw in dict.fromkeys(zones.keywords):
             res.refs.append((res.path, "keyword", kw, normalize_text(kw)))
+        res.cited = [e.row(res.path) for e in parse_cited(parsed.clean_text)]
         return stage
 
 
@@ -446,6 +456,14 @@ def write_year(paths: BuildPaths, year: int, results: list[DocResult]) -> None:
     _write_parquet(
         pd.DataFrame(refs, columns=["path", "kind", "value", "value_norm"], dtype=object),
         paths.refs(year),
+    )
+    from nyaya.link.cited import CITED_COLUMNS
+
+    _write_parquet(
+        pd.DataFrame(
+            [c for r in results for c in r.cited], columns=list(CITED_COLUMNS), dtype=object
+        ),
+        paths.cited(year),
     )
 
     skipped = [s for r in results for s in r.skipped]
@@ -957,6 +975,17 @@ def bm25_version(settings: Settings, version: str, force: bool) -> str:  # pragm
     return str(directory)
 
 
+def cited_backfill(settings: Settings, version: str) -> dict[str, int]:  # pragma: no cover
+    """Refill `cited_cases` of a loaded `version` from its judgments' clean_text."""
+    from nyaya.store.db import connect
+    from nyaya.store.loader import backfill_cited
+
+    with connect(settings, autocommit=True) as conn:
+        out = backfill_cited(conn, version)
+    log.info("cited-backfill %s: %s", version, out)
+    return out
+
+
 def version_status(settings: Settings, version: str) -> str | None:  # pragma: no cover
     from nyaya.store.db import connect
 
@@ -997,6 +1026,11 @@ def build_parser() -> argparse.ArgumentParser:
     bm = sub.add_parser("bm25", help="build the BM25 keyword index of a loaded version")
     bm.add_argument("--version", required=True)
     bm.add_argument("--force", action="store_true", help="rebuild even if it is current")
+    cb = sub.add_parser(
+        "cited-backfill",
+        help="refill the cited cases of a loaded version from its clean text (CPU only)",
+    )
+    cb.add_argument("--version", required=True)
 
     r = sub.add_parser("run", help="every stage for --years, skipping finished work")
     r.add_argument("--years", type=parse_years, required=True)
@@ -1051,6 +1085,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         activate_version(settings, args.version, skip_probes=args.skip_probes)
     elif cmd == "bm25":
         bm25_version(settings, args.version, args.force)
+    elif cmd == "cited-backfill":
+        cited_backfill(settings, args.version)
     elif cmd == "run":
         run_manifest(settings, paths, False)
         settings = run_calibrate(settings, paths, False)

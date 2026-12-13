@@ -52,6 +52,7 @@ from nyaya.contracts import (
     AskRequest,
     AskResponse,
     ChunkRecord,
+    CitedCase,
     Era,
     Filters,
     JudgmentRecord,
@@ -96,6 +97,8 @@ class SearchEngine(Protocol):
     def get_chunks(self, ids: Sequence[str]) -> list[ChunkRecord]: ...
 
     def get_judgment(self, path: str) -> JudgmentRecord | None: ...
+
+    def cited_cases(self, path: str) -> list[CitedCase]: ...
 
     def resolve_alias(self, canonical: str) -> str | None: ...
 

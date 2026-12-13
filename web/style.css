@@ -831,6 +831,26 @@ mark { padding: 0.05em 0.1em; border-radius: 2px; background: var(--mark); color
 }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; color: var(--ink); }
+.cited {
+  margin: 0 0 1.25rem;
+  padding: 0.6rem 1rem;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: var(--step--1);
+}
+.cited summary { cursor: pointer; color: var(--muted); }
+.cited summary:hover { color: var(--ink); }
+.cited-treatment {
+  margin: 0.9rem 0 0.3rem;
+  color: var(--muted);
+  font-size: var(--step--1);
+  font-weight: 600;
+}
+.cited-list { margin: 0; padding-left: 1.1rem; }
+.cited-list li { margin: 0.2rem 0; overflow-wrap: anywhere; }
+.cited-cite { color: var(--muted); }
+.cited-cite::before { content: " \2014\00a0"; }
 .judgment-tools { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; margin: 0 0 1rem; }
 .judgment-tools button.primary { min-height: 2.1rem; padding: 0.3rem 1rem; font-size: var(--step--1); }
 .judgment-text {

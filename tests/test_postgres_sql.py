@@ -332,3 +332,32 @@ def test_engine_thresholds_missing_version(settings):
     eng = pg.PostgresSearch(index_version="v1", settings=settings, conn=FakeConn([[]]))
     with pytest.raises(LookupError):
         eng.thresholds()
+
+
+def test_engine_cited_cases(settings):
+    rows = [
+        (
+            0,
+            "A v. B",
+            "[2019] 9 SCR 1036",
+            "scr:2019:9:1036",
+            None,
+            "relied on",
+            None,
+            "2019_9_1036_1050",
+            "A versus B",
+        ),
+        (1, None, "(2009) 14 SCC 201", None, None, "referred to", "16", None, None),
+    ]
+    conn = FakeConn([rows])
+    eng = pg.PostgresSearch(index_version="v1", settings=settings, conn=conn)
+    got = eng.cited_cases("2025_1_781_803")
+    assert [(c.ordinal, c.target_path, c.treatment) for c in got] == [
+        (0, "2019_9_1036_1050", "relied on"),
+        (1, None, "referred to"),
+    ]
+    assert got[1].para == "16" and got[1].case_name is None
+    sql, params = conn.executed[0]
+    assert params == ("v1", "2025_1_781_803")
+    # linked only within the same index version, never to itself
+    assert "a.index_version = c.index_version" in sql and "a.path <> c.path" in sql

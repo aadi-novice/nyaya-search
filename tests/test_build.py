@@ -16,6 +16,7 @@ from judgment_fixtures import ERA_D, JUDGMENTS
 from nyaya import build as b
 from nyaya.config import load_settings
 from nyaya.contracts import ChunkRecord
+from nyaya.link.cited import CITED_COLUMNS
 from nyaya.store import loader
 
 DIM = 1024
@@ -189,6 +190,8 @@ def test_parse_chunk_writes_the_loader_layout(built, settings):
     assert (refs["kind"] == "act").any()
     links = pd.read_parquet(paths.links(2025))
     assert list(links.columns) == ["from_chunk_id", "to_chunk_id"]
+    cited = pd.read_parquet(paths.cited(2025))
+    assert tuple(cited.columns) == CITED_COLUMNS
 
     aliases = pd.read_parquet(paths.root / "aliases.parquet")
     got = set(zip(aliases["alias_norm"], aliases["path"], strict=True))

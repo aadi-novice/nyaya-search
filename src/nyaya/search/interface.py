@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
-from nyaya.contracts import ChunkRecord, Filters, JudgmentRecord, SearchHit
+from nyaya.contracts import ChunkRecord, CitedCase, Filters, JudgmentRecord, SearchHit
 
 
 @runtime_checkable
@@ -32,6 +32,8 @@ class SearchEngine(Protocol):
         ...
 
     def get_judgment(self, path: str) -> JudgmentRecord | None: ...
+
+    def cited_cases(self, path: str) -> list[CitedCase]: ...
 
     def resolve_alias(self, canonical: str) -> str | None:
         """The loaded judgment `path` for a canonical citation, or None."""
