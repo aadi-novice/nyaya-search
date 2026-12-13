@@ -4,7 +4,9 @@ Design, "Answer generation" and file 33.
 
 * A network error, rate limit, timeout or server error (any API error, in
   fact) raises `LLMUnavailable`; the pipeline then returns `passages`.
-* A reply that is not a JSON object raises `LLMBadJSON`. `generate_answer`
+* A reply that is not a JSON object raises `LLMBadJSON`, and so does the
+  provider's own JSON-mode rejection (HTTP 400 `json_validate_failed` or
+  `json_generate_failed`); other 400s stay `LLMUnavailable`. `generate_answer`
   allows one repair retry, sending the parse error back, but only if at least
   `llm.repair_min_seconds_left` seconds remain before
   `timeouts.answer_deadline_s`, measured from when the request arrived.
@@ -146,6 +148,11 @@ class LLMClient:
         self.last_usage = None
         try:
             response = self._client.chat.completions.create(**kwargs)
+        except openai.BadRequestError as exc:
+            bad = provider_json_failure(exc)
+            if bad is not None:
+                raise bad from exc
+            raise LLMUnavailable(f"{type(exc).__name__}: {exc}") from exc
         except (openai.OpenAIError, httpx.HTTPError) as exc:
             raise LLMUnavailable(f"{type(exc).__name__}: {exc}") from exc
         self.last_usage = usage_dict(getattr(response, "usage", None))
@@ -164,6 +171,25 @@ class LLMClient:
                     raw,
                 ) from None
             raise
+
+
+PROVIDER_JSON_CODES = ("json_validate_failed", "json_generate_failed")
+
+
+def provider_json_failure(exc: openai.BadRequestError) -> LLMBadJSON | None:
+    """Groq's JSON mode rejects a reply it cannot parse with HTTP 400 and one of
+    `PROVIDER_JSON_CODES`. That is a bad reply, not an outage, so it becomes
+    `LLMBadJSON` (raw = the rejected text, often empty) and may be repaired."""
+    body = exc.body if isinstance(exc.body, dict) else None
+    if body is not None and isinstance(body.get("error"), dict):
+        body = body["error"]  # some clients keep the {"error": {...}} wrapper
+    if body is None or body.get("code") not in PROVIDER_JSON_CODES:
+        return None
+    raw = body.get("failed_generation")
+    return LLMBadJSON(
+        f"the provider rejected the reply as invalid JSON ({body['code']})",
+        raw if isinstance(raw, str) and raw else None,
+    )
 
 
 def usage_dict(usage: Any) -> dict[str, int] | None:
@@ -225,8 +251,10 @@ def generate_answer(
     left = started_at + t.answer_deadline_s - clock()
     if left < settings.llm.repair_min_seconds_left:
         raise first
+    # no assistant turn when there is no reply text: an empty assistant message
+    # can itself be rejected
     history = [
-        {"role": "assistant", "content": first.raw or ""},
+        *([{"role": "assistant", "content": first.raw}] if first.raw else []),
         {"role": "user", "content": REPAIR_MESSAGE.format(error=first.error)},
     ]
     obj = llm.complete_json(system, user, timeout=min(t.llm_s, left), history=history)

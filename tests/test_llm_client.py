@@ -257,3 +257,57 @@ def test_last_usage_is_kept_for_the_eval_harness():
     with pytest.raises(LLMBadJSON):
         llm.complete_json("s", "u", timeout=5)
     assert llm.last_usage["total_tokens"] == 105  # a bad reply still used tokens
+
+
+# --- the provider's own JSON-mode rejection (Groq HTTP 400) ---------------------
+
+
+def json_400(code="json_validate_failed", failed_generation="", wrapped=False):
+    body = {
+        "message": "Failed to validate JSON.",
+        "type": "invalid_request_error",
+        "code": code,
+        "failed_generation": failed_generation,
+    }
+    if wrapped:
+        body = {"error": body}
+    return openai.BadRequestError(
+        "Failed to validate JSON", response=httpx.Response(400, request=REQ), body=body
+    )
+
+
+@pytest.mark.parametrize("code", ["json_validate_failed", "json_generate_failed"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_provider_json_rejection_is_bad_json_not_unavailable(code, wrapped):
+    llm, _ = client(json_400(code, wrapped=wrapped))
+    with pytest.raises(LLMBadJSON, match=code) as info:
+        llm.complete_json("s", "u", timeout=1)
+    assert info.value.raw is None  # empty failed_generation: no reply text to send back
+
+
+def test_provider_json_rejection_keeps_the_rejected_text():
+    llm, _ = client(json_400(failed_generation='{"sentences": ['))
+    with pytest.raises(LLMBadJSON) as info:
+        llm.complete_json("s", "u", timeout=1)
+    assert info.value.raw == '{"sentences": ['
+
+
+def test_other_400s_stay_unavailable():
+    exc = openai.BadRequestError(
+        "context too long",
+        response=httpx.Response(400, request=REQ),
+        body={"code": "context_length_exceeded", "message": "too long"},
+    )
+    llm, _ = client(exc)
+    with pytest.raises(LLMUnavailable):
+        llm.complete_json("s", "u", timeout=1)
+
+
+def test_provider_json_rejection_is_repaired_without_an_empty_assistant_turn():
+    llm, fake = client(json_400(), reply(json.dumps(GOOD)))
+    clock = Clock()
+    result = generate_answer(llm, "s", "u", started_at=clock(), settings=SETTINGS, clock=clock)
+    assert result.output == GOOD and result.repaired and result.attempts == 2
+    repair_msgs = fake.calls[1]["messages"]
+    assert [m["role"] for m in repair_msgs] == ["system", "user", "user"]
+    assert "not valid" in repair_msgs[2]["content"]
