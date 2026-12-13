@@ -58,6 +58,83 @@ def test_canonical_citation_rejects(text):
     assert canonical_citation(text) is None
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # volume in brackets after a bracketed year
+        ("[2011] (8) SCR 815", "scr:2011:8:815"),
+        ("[2011](8)S.C.R. 815", "scr:2011:8:815"),
+        ("[2010] ( 9 ) SCR 942", "scr:2010:9:942"),
+        # year in round brackets
+        ("(1966) 3 SCR 1", "scr:1966:3:1"),
+        ("(1966) 3 S.C.R. 352", "scr:1966:3:352"),
+        # Supplement volumes, every printed arrangement: same "s" volume
+        ("[1996] Suppl. 10 SCR 585", "scr:1996:s10:585"),
+        ("[2000] Supp. 1 SCR 538", "scr:2000:s1:538"),
+        ("[1990] (3) Suppl. SCR 259", "scr:1990:s3:259"),
+        ("[1993] 2 Suppl. SCR 376", "scr:1993:s2:376"),
+        ("2001 (1) Suppl. SCR 335", "scr:2001:s1:335"),
+        ("2005 Suppl. (1) SCR 1", "scr:2005:s1:1"),
+        ("[2006] SUPPL 6 SCR 72", "scr:2006:s6:72"),
+        ("[2006] Supp.6 SCR 72", "scr:2006:s6:72"),
+        # a bare year and volume
+        ("2019 9 SCR 1036", "scr:2019:9:1036"),
+    ],
+)
+def test_canonical_citation_other_printed_scr_forms(text, expected):
+    assert canonical_citation(text) == expected
+    found = find_citations(f"What was held in {text}?")
+    assert [(k, c) for _, k, c in found] == [("scr", expected)]
+
+
+@pytest.mark.parametrize(
+    ("variants", "expected"),
+    [
+        (
+            [
+                "[2019] 9 SCR 1036",
+                "[2019] 9 S.C.R. 1036",
+                "2019 (9) SCR 1036",
+                "[2019] (9) SCR 1036",
+            ],
+            "scr:2019:9:1036",
+        ),
+        (
+            ["(2019) 9 SCR 1036", "[2019]9 S. C. R. 1036", "2019(9)SCR1036"],
+            "scr:2019:9:1036",
+        ),
+        (
+            ["[2006] SUPP. 6 S.C.R. 72", "[2006] Supp 6 SCR 72", "[2006] (6) Suppl. SCR 72"],
+            "scr:2006:s6:72",
+        ),
+    ],
+)
+def test_all_forms_of_one_citation_agree(variants, expected):
+    # the canonical strings stored in the aliases and cited_cases tables do not move
+    assert {canonical_citation(v) for v in variants} == {expected}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[1957] SCR 953",  # no volume: no canonical form
+        "1957 SCR 953",
+        "[2019] 9 SCRA 1036",
+        "[2019] 9 SCC 1036",
+        "[20151 9 SCR 890",  # OCR junk is repaired only in cited-case lists
+        "[2019] 123 SCR 1",  # a three-digit volume is not an SCR volume
+    ],
+)
+def test_canonical_citation_rejects_scr_lookalikes(text):
+    assert canonical_citation(text) is None
+    assert [k for _, k, _ in find_citations(text) if k == "scr"] == []
+
+
+def test_find_citations_skips_scr_without_volume_but_keeps_the_next():
+    text = "[1957] SCR 953 and [1958] (2) Suppl. SCR 10"
+    assert [c for _, _, c in find_citations(text)] == ["scr:1958:s2:10"]
+
+
 def test_canonical_citation_none_input():
     assert canonical_citation(None) is None  # type: ignore[arg-type]
 

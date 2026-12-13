@@ -208,6 +208,56 @@ def test_foreign_citation_pattern_is_a_rule_break(citation):
     assert result.rule_breaks[0].detail
 
 
+def run_real_finder(passages: dict, sentences: list) -> CheckResult:
+    """`run` with the real `find_citations` (link/aliases.py) instead of the fake."""
+    from nyaya.link.aliases import find_citations
+
+    label_map = {label: make_ref(p) for label, p in passages.items()}
+    chunks = {p["chunk_id"]: make_chunk(p) for p in passages.values()}
+    return check(
+        {"sentences": sentences, "gaps": []},
+        label_map,
+        chunks,
+        SETTINGS,
+        find_citations=find_citations,
+        resolve_alias=fake_resolve_alias,
+    )
+
+
+@pytest.mark.parametrize("case", CASES, ids=[c["id"] for c in CASES])
+def test_fixture_case_with_real_finder(case):
+    # the fixture's verdicts hold with the real patterns too
+    result = run_real_finder(case["passages"], [case["sentence"]])
+    assert bool(result.verified) is case["expected"]["verified"]
+
+
+@pytest.mark.parametrize(
+    "citation",
+    ["[2025] (1) SCR 230", "(2025) 1 SCR 230", "[2025] (1) S.C.R. 230", "2025 INSC 31"],
+)
+def test_other_printed_forms_of_a_passage_citation_pass(citation):
+    sent = {
+        "sentence": f"In {citation} the Court held quashing is rare.",
+        "citations": [{"label": "P1", "quote": P1_QUOTE}],
+    }
+    result = run_real_finder(BASE, [sent])
+    assert len(result.verified) == 1 and not result.rule_breaks
+
+
+@pytest.mark.parametrize(
+    "citation",
+    ["(2001) 1 SCR 1", "[2001] (1) SCR 1", "[1999] 3 Suppl. SCR 999", "1999 (3) Suppl. SCR 999"],
+)
+def test_other_printed_forms_of_a_foreign_citation_are_rule_breaks(citation):
+    sent = {
+        "sentence": f"As held in {citation}, quashing is rare.",
+        "citations": [{"label": "P1", "quote": P1_QUOTE}],
+    }
+    result = run_real_finder(BASE, [sent])
+    assert not result.verified
+    assert [b.kind for b in result.rule_breaks] == ["uncited_citation"]
+
+
 def test_cnr_in_sentence_is_not_checked():
     sent = {
         "sentence": "The case ESCR010004242099 shows quashing is rare.",

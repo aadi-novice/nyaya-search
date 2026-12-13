@@ -508,6 +508,24 @@ def test_judgment_link_from_a_browser_gets_the_page(client: TestClient) -> None:
     assert "app.js" in r.text
 
 
+@pytest.mark.parametrize(
+    ("path", "params", "accept", "status"),
+    [
+        ("2025_1_230_238", {}, "text/html,application/xhtml+xml,*/*;q=0.8", 200),
+        ("2025_1_230_238", {}, "application/json", 200),
+        ("9999_1_1_1", {}, "application/json", 404),
+        ("2025_1_230_238", {"highlight": "2025_1_230_238#judgment#999"}, "application/json", 404),
+    ],
+)
+def test_judgment_varies_on_accept(
+    client: TestClient, path: str, params: dict, accept: str, status: int
+) -> None:
+    # the page and the JSON share one URL: a cache must key them on Accept
+    r = client.get(f"/judgment/{path}", params=params, headers={"accept": accept})
+    assert r.status_code == status
+    assert "accept" in [v.strip().lower() for v in r.headers.get("vary", "").split(",")]
+
+
 # --- POST /rewrite ---------------------------------------------------------------------
 
 

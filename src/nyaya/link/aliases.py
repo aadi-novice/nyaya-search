@@ -3,7 +3,9 @@
 Canonical forms (design, Technical Plan step 6 and file 24):
 
     scr:2025:1:230        [2025] 1 S.C.R. 230   or   2025 (1) SCR 230
+                          or   [2025] (1) SCR 230   or   (2025) 1 SCR 230
     scr:2006:s6:72        [2006] SUPP. 6 S.C.R. 72   (Supplement volume)
+                          or   [2006] (6) Suppl. SCR 72   or   2006 Supp. (6) SCR 72
     insc:2025:31          2025 INSC 31   or   2025INSC31
     scc:2009:8:751        (2009) 8 SCC 751
     air:1999:3750         AIR 1999 SC 3750
@@ -31,24 +33,45 @@ from typing import Any
 _NB = r"(?<![\dA-Za-z])"  # no digit or letter just before
 _NA = r"(?![\dA-Za-z])"  # no digit or letter just after
 
-_SCR_BRACKET = re.compile(
-    _NB + r"\[(\d{4})\]\s*(SUPP\.?\s*)?(\d+)\s*S\.?\s*C\.?\s*R\.?\s*(\d+)" + _NA, re.IGNORECASE
+# SCR, every printed form: the year in [..], (..) or bare, a volume plain or in
+# brackets before and/or after an optional "Supp."/"Suppl." marker, then SCR
+# (dotted or not) and the page. One pattern for the router, the citation check,
+# the aliases table and cited-case lists (link/cited.py), so all agree:
+#   [2025] 1 S.C.R. 230      2025 (1) SCR 230      (1966) 3 SCR 352
+#   [2011] (8) SCR 815       [2006] SUPP. 6 SCR 72  [1990] (3) Suppl. SCR 259
+#   [1993] 2 Suppl. SCR 376  2001 (1) Suppl. SCR 335  2005 Suppl. (1) SCR 1
+# A cite without a volume ("[1957] SCR 953") matches but has no canonical form.
+# Groups: 1 year, 2-3 volume before the marker, 4 marker, 5-6 volume after, 7 page.
+_VOL = r"(?:\(\s*(\d{1,2})\s*\)|(\d{1,2})(?!\d))"
+SCR_PATTERN = re.compile(
+    _NB
+    + r"[\[(]?\s*((?:1[89]|20)\d{2})(?:\s*[\])\[]\s*|\s+|(?=\())"
+    + _VOL
+    + r"?\s*(SUPPL?\.?)?\s*"
+    + _VOL
+    + r"?\s*S\.?\s*C\.?\s*R\.?\s*(\d{1,4})"
+    + _NA,
+    re.IGNORECASE,
 )
-_SCR_PAREN = re.compile(_NB + r"(\d{4})\s*\((\d+)\)\s*SCR\s*(\d+)" + _NA, re.IGNORECASE)
 _NEUTRAL = re.compile(_NB + r"(\d{4})\s*INSC\s*(\d+)" + _NA, re.IGNORECASE)
 _SCC = re.compile(_NB + r"\((\d{4})\)\s*(\d+)\s*SCC\s*(\d+)" + _NA, re.IGNORECASE)
 _AIR = re.compile(_NB + r"AIR\s*(\d{4})\s*SC\s*(\d+)" + _NA, re.IGNORECASE)
 _CNR = re.compile(r"\b[A-Z]{4}\d{12}\b", re.IGNORECASE)
 
 
-def _scr_bracket(m: re.Match[str]) -> str:
-    year, supp, vol, page = m.group(1), m.group(2), m.group(3), m.group(4)
+def scr_from_match(m: re.Match[str]) -> str | None:
+    """The canonical SCR string of a `SCR_PATTERN` match.
+
+    None if it has no volume, or a volume both before and after the Supplement
+    place ("[2019] 9 3 SCR 1"): which one is meant is a guess.
+    """
+    year, supp, page = m.group(1), m.group(4), m.group(7)
+    before, after = m.group(2) or m.group(3), m.group(5) or m.group(6)
+    vol = before or after
+    if vol is None or (before and after):
+        return None
     vol_s = f"s{int(vol)}" if supp else str(int(vol))
     return f"scr:{int(year)}:{vol_s}:{int(page)}"
-
-
-def _scr_paren(m: re.Match[str]) -> str:
-    return f"scr:{int(m.group(1))}:{int(m.group(2))}:{int(m.group(3))}"
 
 
 def _neutral(m: re.Match[str]) -> str:
@@ -68,8 +91,7 @@ def _cnr(m: re.Match[str]) -> str:
 
 
 PATTERNS: tuple[tuple[str, re.Pattern[str], Any], ...] = (
-    ("scr", _SCR_BRACKET, _scr_bracket),
-    ("scr", _SCR_PAREN, _scr_paren),
+    ("scr", SCR_PATTERN, scr_from_match),
     ("neutral", _NEUTRAL, _neutral),
     ("scc", _SCC, _scc),
     ("air", _AIR, _air),
@@ -87,7 +109,9 @@ def find_citations(text: str) -> list[Found]:
     cands: list[Found] = []
     for kind, rx, canon in PATTERNS:
         for m in rx.finditer(text):
-            cands.append(((m.start(), m.end()), kind, canon(m)))
+            c = canon(m)
+            if c is not None:  # an SCR cite without a volume has no canonical form
+                cands.append(((m.start(), m.end()), kind, c))
     cands.sort(key=lambda f: (f[0][0], -f[0][1]))
     out: list[Found] = []
     last_end = -1
@@ -106,7 +130,9 @@ def canonical_citation(s: str) -> str | None:
     for _, rx, canon in PATTERNS:
         m = rx.fullmatch(s)
         if m:
-            return canon(m)
+            c = canon(m)
+            if c is not None:
+                return c
     return None
 
 

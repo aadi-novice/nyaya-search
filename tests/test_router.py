@@ -34,6 +34,13 @@ LABELLED = [
     ("[2006] SUPP. 6 S.C.R. 72", L),
     ("[2006] Supp 6 SCR 72", L),
     ("[2010] 12 S.C.R 400 and its ratio", L),
+    ("[2011] (8) SCR 815", L),
+    ("What was decided in (1966) 3 SCR 1?", L),
+    ("[1996] Suppl. 10 SCR 585", L),
+    ("[1990] (3) Suppl. SCR 259 on adverse possession", L),
+    ("[1993] 2 Suppl. SCR 376", L),
+    ("[2000] Supp. 1 SCR 538", L),
+    ("2001 (1) Suppl. SCR 335", L),
     # --- citation lookup: CNR ---
     ("ESCR010004242025", L),
     ("case ESCR010004242025 details", L),
@@ -65,6 +72,8 @@ LABELLED = [
     ("ESCR0100042420251", H),  # 13 digits
     ("ESC010004242025", H),  # 3 letters
     ("12345 INSC 3", H),  # five-digit year is not a year
+    ("[1957] SCR 953", H),  # no volume: no canonical form
+    ("[20151 9 SCR 890", H),  # OCR junk is repaired only in cited-case lists
 ]
 
 
@@ -90,6 +99,13 @@ def test_anticipatory_bail_routes_hybrid():
         ("[2025] 1 S.C.R. 230", "scr:2025:1:230", "scr"),
         ("2025 (1) SCR 230", "scr:2025:1:230", "scr"),
         ("[2006] SUPP. 6 S.C.R. 72", "scr:2006:s6:72", "scr"),
+        ("[2011] (8) SCR 815", "scr:2011:8:815", "scr"),
+        ("(1966) 3 SCR 1", "scr:1966:3:1", "scr"),
+        ("[1996] Suppl. 10 SCR 585", "scr:1996:s10:585", "scr"),
+        ("[1990] (3) Suppl. SCR 259", "scr:1990:s3:259", "scr"),
+        ("[1993] 2 Suppl. SCR 376", "scr:1993:s2:376", "scr"),
+        ("[2000] Supp. 1 SCR 538", "scr:2000:s1:538", "scr"),
+        ("2001 (1) Suppl. SCR 335", "scr:2001:s1:335", "scr"),
         ("ESCR010004242025", "cnr:escr010004242025", "cnr"),
         ("escr010004242025", "cnr:escr010004242025", "cnr"),
     ],
