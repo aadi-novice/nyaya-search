@@ -177,6 +177,15 @@ def _d_block(text: str) -> str | None:
     return re.sub(r"\s+", " ", " ".join(lines)).strip()
 
 
+# An opinion heading glued to the first name of a list split by opinion:
+# "In the judgment of B.R. Gavai, J. E.V. Chinnaiah v. ...", "Per X, J.: ...".
+_OPINION_PREFIX = re.compile(
+    r"^(?:In the (?:order|judge?ment|opinion) of|Per)\s.+?,\s*(?:CJI|JJ?)\b\.?"
+    r"(?:\s*\([^)]*\))?\s*:?\s*",
+    re.IGNORECASE,
+)
+
+
 def _split_entry(entry: str) -> tuple[str | None, str]:
     """(case name, citation) of one Era D entry."""
     m = _CITE_START.search(entry)
@@ -184,6 +193,7 @@ def _split_entry(entry: str) -> tuple[str | None, str]:
         return (entry or None, "") if m is None else (None, entry)
     name = entry[: m.start()].rstrip(" ,:;")
     name = re.sub(r"\s*,?\s*reported in$", "", name, flags=re.IGNORECASE)
+    name = _OPINION_PREFIX.sub("", name)
     return name or None, entry[m.start() :].strip()
 
 

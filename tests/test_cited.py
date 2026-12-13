@@ -197,3 +197,19 @@ def test_scr_canonical(text, expected):
 )
 def test_normalize_treatment(text, expected):
     assert normalize_treatment(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("heading", "name"),
+    [
+        ("In the judgment of B.R. Gavai, J. ", "E.V. Chinnaiah v. State of Andhra Pradesh"),
+        ("In the Order of Pankaj Mithal, J. ", "Arvind Kejriwal v. Directorate of Enforcement"),
+        ("In the judgment of Sanjiv Khanna, CJI ", "Shilpa Sailesh v. Varun Sreenivasan"),
+        ("In the judgement of Surya Kant, J: ", "Arnesh Kumar v. State of Bihar"),
+        ("In the judgment of Dipankar Datta, J. (Concurring) ", "Daryao v. State of U.P."),
+    ],
+)
+def test_opinion_heading_is_not_part_of_the_case_name(heading, name):
+    text = f"Case Law Cited\n{heading}{name} [2024] 7 SCR 2363 – relied on.\nList of Acts\n"
+    entries = parse_cited(text)
+    assert [e.case_name for e in entries] == [name]
