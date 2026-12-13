@@ -397,7 +397,7 @@ def test_load_flow_success(tmp_path, settings):
     }
     tables = [sql.split()[1] for sql, _ in conn.copies]
     assert tables == ["judgments", "chunks", "chunk_vectors", "aliases", "links", "refs"]
-    insert_sql, insert_params = conn.executed[0]
+    insert_sql, insert_params = next(e for e in conn.executed if "INSERT INTO" in e[0])
     assert "'building'" in insert_sql
     assert insert_params[0] == "v1"
     assert insert_params[7:9] == (
@@ -493,3 +493,15 @@ def test_judgment_rows_turn_float_integers_back_into_int():
     assert rows[0]["pages"] == 7 and isinstance(rows[0]["pages"], int)
     assert isinstance(rows[0]["offset_data"], int)
     assert rows[1]["pages"] is None and rows[1]["offset_data"] is None
+
+
+def test_new_version_inherits_the_active_thresholds(settings):
+    from nyaya.store.loader import inherited_thresholds
+
+    active = FakeConn(lambda sql, params: [(0.99691, None)] if "status = 'active'" in sql else [])
+    assert inherited_thresholds(active, settings) == (0.99691, settings.refusal.threshold_cohere)
+    none_active = FakeConn()
+    assert inherited_thresholds(none_active, settings) == (
+        settings.refusal.threshold_qwen,
+        settings.refusal.threshold_cohere,
+    )

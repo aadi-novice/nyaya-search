@@ -403,7 +403,26 @@ def _copy(cur: Any, table: str, columns: Sequence[str], rows: Iterable[Sequence[
     return n
 
 
+def inherited_thresholds(conn: Any, settings: Settings) -> tuple[float | None, float | None]:
+    """The active version's tuned thresholds, else the `[refusal]` seeds.
+
+    A new version starts with the thresholds in use, so the activation probes
+    test "the current threshold on the new score scale": the risk they guard.
+    """
+    row = conn.execute(
+        "SELECT threshold_qwen, threshold_cohere FROM index_versions WHERE status = 'active'"
+    ).fetchone()
+    seeds = (settings.refusal.threshold_qwen, settings.refusal.threshold_cohere)
+    if row is None:
+        return seeds
+    return (
+        row[0] if row[0] is not None else seeds[0],
+        row[1] if row[1] is not None else seeds[1],
+    )
+
+
 def insert_version_row(conn: Any, version: str, settings: Settings) -> None:
+    qwen, cohere = inherited_thresholds(conn, settings)
     conn.execute(
         "INSERT INTO index_versions (id, status, clean_text_version, chunker_version,"
         " config_version, embed_model, embed_revision, reranker_model, threshold_qwen,"
@@ -417,8 +436,8 @@ def insert_version_row(conn: Any, version: str, settings: Settings) -> None:
             settings.embed.model,
             settings.embed.revision or None,
             settings.rerank.model,
-            settings.refusal.threshold_qwen,
-            settings.refusal.threshold_cohere,
+            qwen,
+            cohere,
             settings.snapshot_date,
         ),
     )

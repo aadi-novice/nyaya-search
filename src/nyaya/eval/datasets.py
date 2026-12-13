@@ -83,6 +83,20 @@ class AdversarialItem(_Row):
     note: str | None = None
 
 
+class ProbeItem(_Row):
+    """probes_v1.jsonl: a fixed question with the gate outcome it should get.
+
+    `expected` is `answer` (the top rerank score should reach the threshold)
+    or `refuse`; `source` is the dataset file stem the question was copied from.
+    """
+
+    id: str
+    question: str = Field(min_length=1)
+    expected: Literal["answer", "refuse"]
+    source: str
+    filters: Filters | None = None
+
+
 class HandLabel(_Row):
     """hand_labels_v1.jsonl: the author's labels for judge-validate (Phase 3)."""
 

@@ -275,6 +275,18 @@ strictness = 3            # questions generated per answer for answer relevancy
 embed_model = "sentence-transformers/all-MiniLM-L6-v2"  # small, CPU-friendly
 embed_device = "cpu"      # never the GPU: the build may be using it
 
+[probe]
+# nyaya-eval probe, and the gate `nyaya-build activate` runs before it makes a
+# version active: the version's stored threshold_qwen on a fixed set of 10
+# answerable and 10 unanswerable questions (eval/datasets/probes_v1.jsonl).
+# Bounds are inclusive; shares move in steps of 0.1. On dev the gate refuses
+# 95% of unanswerable and 9.1% of answerable questions, so 0.7 / 0.3 leave
+# room for 2-3 unlucky probes each way but fail a threshold that refuses
+# everything (wrong share 1.0) or nothing (correct share 0.0).
+dataset = "eval/datasets/probes_v1.jsonl"
+min_correct_refusal_share = 0.7
+max_wrong_refusal_share = 0.3
+
 [lawyer]
 sample_size = 30
 seed = 13

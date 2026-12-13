@@ -1577,7 +1577,9 @@ shown is an exact substring of the passage it cites:
     *   A `/search` endpoint, so passages show before the written answer.
         (Built 2026-11-13; see "API" under Shared contracts.)
     *   A set of probe questions that checks the threshold on every new
-        index version.
+        index version. (Built 2026-12-13; `nyaya-eval probe`, run by
+        `nyaya-build activate` before the switch; see "Threshold probes" in
+        docs/eval_results.md.)
     *   Using the headnote as a second source for opinion type.
     *   A vector cache keyed by content hash.
     *   Provider failover for the answer LLM.

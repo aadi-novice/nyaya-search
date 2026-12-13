@@ -91,6 +91,34 @@ the logit would refuse exactly the same questions. `threshold_cohere` is
 still the 0.20 seed (paid fallback, not tuned). Caveat: the same 40
 unanswerable questions are used for tuning and for G5 below.
 
+## Threshold probes (built 2026-12-13; not yet run live)
+
+A rebuild can move the reranker's score scale, so a stored threshold may
+refuse every question or none. `nyaya-eval probe [--index-version V]` runs
+20 fixed questions (`eval/datasets/probes_v1.jsonl`: 10 answerable from
+`dev_draft_v0`, 10 unanswerable from `unanswerable_v1`, every 4th by id)
+through `hybrid_rerank` with the Qwen reranker, compares each top score with
+V's stored `threshold_qwen` (NULL reads as 1.0, as in the pipeline), and
+saves a `probe` run. It exits 1 when the refused share of the unanswerable
+probes is below `probe.min_correct_refusal_share` (0.7) or the refused share
+of the answerable probes is above `probe.max_wrong_refusal_share` (0.3);
+both bounds are inclusive. It only reads `index_versions`; it never writes a
+threshold or a status.
+
+`nyaya-build activate` (and `run`) runs the probe on the version before
+making it active. On failure the build exits 6, the version keeps its status
+and the active version is untouched. `--skip-probes` skips the check.
+Activation therefore loads the embedder and reranker on the GPU; while the
+API holds the GPU, an urgent rollback needs `--skip-probes`.
+
+*   **Which threshold a new version gets:** `nyaya-build load` copies the
+    active version's thresholds onto the new row (`inherited_thresholds` in
+    `store/loader.py`); the `[refusal]` seeds are used only when no version
+    is active. So the probe checks "the threshold in use, on the new score
+    scale", which is the risk it guards. If it fails, the new scale really
+    moved: activate with `--skip-probes`, run `tune-threshold`, then
+    `nyaya-eval probe`.
+
 ## Rerank depth (speed experiment, 2026-12-13; setting unchanged)
 
 The reranker is the slowest stage, and its time grows with

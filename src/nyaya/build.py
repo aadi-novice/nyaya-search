@@ -9,7 +9,8 @@ Subcommands, run in this order (`run` does them all, skipping finished work):
     nyaya-build load --version <name>          a new `building` index version, checked
                                                (also builds build/bm25/<name>)
     nyaya-build bm25 --version <name>          (re)build that BM25 keyword index alone
-    nyaya-build activate --version <name>
+    nyaya-build activate --version <name>      runs the probe check first (GPU);
+                                               --skip-probes to skip it
     nyaya-build run --years 2025 --version <name>
 
 `--years` takes `2025`, `2010-2026` or `2024,2025`. Years are decision years.
@@ -38,7 +39,8 @@ its stamp exists and records the same clean_text, chunker and config versions
 succeeds, so an interrupted run resumes at the first unfinished year.
 
 Exit codes: 0 success; 2 calibration or usage error; 3 a G6 metric failed;
-4 errors above `build.max_error_share`; 5 a post-load check failed.
+4 errors above `build.max_error_share`; 5 a post-load check failed;
+6 the probe check failed, so the version was not activated.
 """
 
 from __future__ import annotations
@@ -67,6 +69,7 @@ from nyaya.contracts import ChunkRecord, Era
 log = logging.getLogger("nyaya.build")
 
 ERROR_EXIT_CODE = 4
+PROBE_EXIT_CODE = 6
 G6_EXIT_CODE = 3
 UNMAPPED_TOP_N = 200
 SKIPPED_COLUMNS = ("path", "stage", "reason", "detail")
@@ -887,12 +890,54 @@ def load_version(
     return report
 
 
-def activate_version(settings: Settings, version: str) -> dict[str, Any]:  # pragma: no cover
+def probe_check(settings: Settings, version: str) -> list[str]:  # pragma: no cover
+    """`nyaya-eval probe` on `version` (GPU, read only); the failed bounds."""
+    from nyaya.eval.probe import probe_version
+    from nyaya.store.db import connect
+
+    with connect(settings, autocommit=True) as conn:
+        report, failures = probe_version(settings, conn, version)
+    log.info(
+        "probe %s: threshold %s, correct refusals %.2f, wrong refusals %.2f (run %s)",
+        version,
+        report["threshold"],
+        report["correct_refusal_share"],
+        report["wrong_refusal_share"],
+        report["run_id"],
+    )
+    return failures
+
+
+def _activate_row(settings: Settings, version: str) -> dict[str, Any]:  # pragma: no cover
     from nyaya.store.db import connect
     from nyaya.store.loader import activate
 
     with connect(settings, autocommit=True) as conn:
-        out = activate(conn, version)
+        return activate(conn, version)
+
+
+def activate_version(
+    settings: Settings, version: str, *, skip_probes: bool = False
+) -> dict[str, Any]:
+    """Make `version` active, after the probe check passes on it.
+
+    The probe runs on the version before the switch, with the threshold
+    stored on its row. On failure the version keeps its status, the active
+    version is untouched, and the build exits with PROBE_EXIT_CODE.
+    """
+    if skip_probes:
+        log.warning("activate %s: probe check skipped (--skip-probes)", version)
+    else:
+        failures = probe_check(settings, version)
+        if failures:
+            for f in failures:
+                log.error("probe %s: %s", version, f)
+            log.error(
+                "activate %s: not activated. Retune or fix the threshold, or pass --skip-probes.",
+                version,
+            )
+            raise SystemExit(PROBE_EXIT_CODE)
+    out = _activate_row(settings, version)
     log.info("activate: %s", out)
     return out
 
@@ -948,6 +993,7 @@ def build_parser() -> argparse.ArgumentParser:
     ld.add_argument("--years", type=parse_years, default=None, help="default: every built year")
     a = sub.add_parser("activate", help="make a ready index version active")
     a.add_argument("--version", required=True)
+    a.add_argument("--skip-probes", action="store_true", help="activate without the probe check")
     bm = sub.add_parser("bm25", help="build the BM25 keyword index of a loaded version")
     bm.add_argument("--version", required=True)
     bm.add_argument("--force", action="store_true", help="rebuild even if it is current")
@@ -957,6 +1003,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--version", required=True)
     r.add_argument("--workers", type=int, default=1)
     r.add_argument("--no-activate", action="store_true")
+    r.add_argument("--skip-probes", action="store_true", help="activate without the probe check")
     return p
 
 
@@ -1001,7 +1048,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif cmd == "load":
         load_version(settings, args.version, years=args.years)
     elif cmd == "activate":
-        activate_version(settings, args.version)
+        activate_version(settings, args.version, skip_probes=args.skip_probes)
     elif cmd == "bm25":
         bm25_version(settings, args.version, args.force)
     elif cmd == "run":
@@ -1015,7 +1062,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             log.info("load: version %s exists (%s), skipped", args.version, status)
         if not args.no_activate and version_status(settings, args.version) == "ready":
-            activate_version(settings, args.version)
+            activate_version(settings, args.version, skip_probes=args.skip_probes)
     return 0
 
 
