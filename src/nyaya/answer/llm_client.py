@@ -92,8 +92,10 @@ class LLMClient:
         api_key: str | None = None,
         json_mode: bool = True,
         reasoning_effort: str = "",
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.model = model
+        self._clock = clock
         self.reasoning_effort = reasoning_effort
         self.max_output_tokens = max_output_tokens
         self.json_mode = json_mode
@@ -137,6 +139,74 @@ class LLMClient:
         json_mode: bool | None = None,
     ) -> dict[str, Any]:
         """One call. `json_mode` overrides the client's setting for this call."""
+        kwargs = self._kwargs(system, user, timeout, history, json_mode)
+        self.last_usage = None
+        try:
+            response = self._client.chat.completions.create(**kwargs)
+        except openai.BadRequestError as exc:
+            raise _bad_request(exc) from exc
+        except (openai.OpenAIError, httpx.HTTPError) as exc:
+            raise LLMUnavailable(f"{type(exc).__name__}: {exc}") from exc
+        self.last_usage = usage_dict(getattr(response, "usage", None))
+        if not response.choices:
+            raise LLMBadJSON("empty reply (no choices)")
+        choice = response.choices[0]
+        return self._parse_reply(choice.message.content, choice.finish_reason)
+
+    def stream_json(
+        self,
+        system: str,
+        user: str,
+        timeout: float,
+        *,
+        on_text: Callable[[str], None],
+    ) -> dict[str, Any]:
+        """`complete_json` with `stream=True`: the same model, parameters and JSON
+        mode, and the same errors. `on_text` gets each piece of the reply as it
+        arrives. The SDK's timeout bounds each read, not the whole reply, so the
+        whole reply is held to `timeout` seconds here (`LLMUnavailable`)."""
+        kwargs = self._kwargs(system, user, timeout, (), None)
+        kwargs["stream"] = True
+        self.last_usage = None
+        deadline = self._clock() + timeout
+        parts: list[str] = []
+        finish_reason: str | None = None
+        try:
+            stream = self._client.chat.completions.create(**kwargs)
+            try:
+                for chunk in stream:
+                    if self._clock() > deadline:
+                        raise LLMUnavailable(f"the streamed reply took longer than {timeout:g} s")
+                    usage = usage_dict(getattr(chunk, "usage", None))
+                    if usage is not None:
+                        self.last_usage = usage
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    text = getattr(choice.delta, "content", None)
+                    if text:
+                        parts.append(text)
+                        on_text(text)
+                    if choice.finish_reason:
+                        finish_reason = choice.finish_reason
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
+        except openai.BadRequestError as exc:
+            raise _bad_request(exc) from exc
+        except (openai.OpenAIError, httpx.HTTPError) as exc:
+            raise LLMUnavailable(f"{type(exc).__name__}: {exc}") from exc
+        return self._parse_reply("".join(parts), finish_reason)
+
+    def _kwargs(
+        self,
+        system: str,
+        user: str,
+        timeout: float,
+        history: Sequence[dict[str, str]],
+        json_mode: bool | None,
+    ) -> dict[str, Any]:
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -153,32 +223,27 @@ class LLMClient:
             kwargs["response_format"] = {"type": "json_object"}
         if self.reasoning_effort:
             kwargs["reasoning_effort"] = self.reasoning_effort
-        self.last_usage = None
-        try:
-            response = self._client.chat.completions.create(**kwargs)
-        except openai.BadRequestError as exc:
-            bad = provider_json_failure(exc)
-            if bad is not None:
-                raise bad from exc
-            raise LLMUnavailable(f"{type(exc).__name__}: {exc}") from exc
-        except (openai.OpenAIError, httpx.HTTPError) as exc:
-            raise LLMUnavailable(f"{type(exc).__name__}: {exc}") from exc
-        self.last_usage = usage_dict(getattr(response, "usage", None))
-        if not response.choices:
-            raise LLMBadJSON("empty reply (no choices)")
-        choice = response.choices[0]
-        raw = choice.message.content
+        return kwargs
+
+    def _parse_reply(self, raw: str | None, finish_reason: str | None) -> dict[str, Any]:
         if not raw:
             raise LLMBadJSON("empty reply", raw)
         try:
             return parse_json_object(raw)
         except LLMBadJSON as exc:
-            if choice.finish_reason == "length":
+            if finish_reason == "length":
                 raise LLMBadJSON(
                     f"reply cut off at max_output_tokens ({self.max_output_tokens}): {exc.error}",
                     raw,
                 ) from None
             raise
+
+
+def _bad_request(exc: openai.BadRequestError) -> LLMError:
+    bad = provider_json_failure(exc)
+    if bad is not None:
+        return bad
+    return LLMUnavailable(f"{type(exc).__name__}: {exc}")
 
 
 PROVIDER_JSON_CODES = ("json_validate_failed", "json_generate_failed")
@@ -277,3 +342,53 @@ def generate_answer(
     else:
         obj = llm.complete_json(system, user, timeout=min(t.llm_s, left), history=history)
     return LLMResult(validate_answer_shape(obj), attempts=2, repaired=True)
+
+
+class StreamingCompleter(JSONCompleter, Protocol):
+    def stream_json(
+        self, system: str, user: str, timeout: float, *, on_text: Callable[[str], None]
+    ) -> dict[str, Any]: ...
+
+
+def stream_answer(
+    llm: StreamingCompleter,
+    system: str,
+    user: str,
+    *,
+    started_at: float,
+    settings: Settings,
+    on_event: Callable[[dict[str, Any]], None],
+    on_fallback: Callable[[str], None] = lambda error: None,
+    clock: Callable[[], float] = time.monotonic,
+) -> LLMResult:
+    """`generate_answer`, streamed (POST /ask/stream): each sentence goes to
+    `on_event` as a draft, `{"type": "draft", "index": i, "sentence": s}`, as
+    soon as the LLM has written it.
+
+    On any failure of the streamed call (an API error, a stream cut off or too
+    slow, a reply that is not the JSON object) it sends `{"type": "reset"}` (drop
+    the drafts), tells `on_fallback` why, and runs `generate_answer`: a fresh
+    call, with its one repair retry, within what is left of the time limits.
+    """
+    from nyaya.answer.stream_draft import DraftSentences
+
+    t = settings.timeouts
+    hard_left = started_at + t.request_s - clock()
+    if hard_left <= 0:
+        raise LLMUnavailable("no time left before the request limit")
+    drafts = DraftSentences()
+
+    def on_text(text: str) -> None:
+        new = drafts.feed(text)
+        first = drafts.count - len(new)
+        for i, sentence in enumerate(new):
+            on_event({"type": "draft", "index": first + i, "sentence": sentence})
+
+    try:
+        obj = llm.stream_json(system, user, min(t.llm_s, hard_left), on_text=on_text)
+        return LLMResult(validate_answer_shape(obj), attempts=1, repaired=False)
+    except Exception as exc:  # any failure: the non-streamed path decides
+        error = f"stream: {type(exc).__name__}: {exc}"
+    on_fallback(error)
+    on_event({"type": "reset"})
+    return generate_answer(llm, system, user, started_at=started_at, settings=settings, clock=clock)

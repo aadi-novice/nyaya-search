@@ -333,3 +333,152 @@ def test_json_mode_can_be_switched_on_for_one_call():
     llm = LLMClient(model="m", max_output_tokens=800, client=fake, json_mode=False)
     llm.complete_json("s", "u", timeout=1, json_mode=True)
     assert fake.calls[0]["response_format"] == {"type": "json_object"}
+
+
+# --- stream_json and stream_answer (stream, then replace) ---------------------------
+
+
+def chunk(text=None, finish_reason=None, choices=True):
+    if not choices:
+        return SimpleNamespace(choices=[], usage=None)
+    delta = SimpleNamespace(content=text)
+    return SimpleNamespace(
+        choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)], usage=None
+    )
+
+
+class FakeStream:
+    """An SDK stream: yields the chunks, raises an exception item, records close()."""
+
+    def __init__(self, items):
+        self.items = list(items)
+        self.closed = False
+
+    def __iter__(self):
+        for item in self.items:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    def close(self):
+        self.closed = True
+
+
+def pieces(text, n=5):
+    return [chunk(text[i : i + n]) for i in range(0, len(text), n)]
+
+
+def test_stream_json_sends_the_same_request_with_stream_true():
+    text = json.dumps(GOOD)
+    stream = FakeStream([chunk(choices=False), *pieces(text), chunk(None, "stop")])
+    llm, fake = client(stream)
+    seen: list[str] = []
+    assert llm.stream_json("SYS", "USER", 7, on_text=seen.append) == GOOD
+    assert "".join(seen) == text and len(seen) > 1
+    call = fake.calls[0]
+    assert call["stream"] is True
+    assert call["response_format"] == {"type": "json_object"}
+    assert call["temperature"] == 0 and call["max_tokens"] == 800 and call["timeout"] == 7
+    assert stream.closed
+
+
+def test_stream_json_error_mid_stream_is_unavailable_and_closes():
+    rate = openai.RateLimitError("slow down", response=httpx.Response(429, request=REQ), body=None)
+    stream = FakeStream([*pieces('{"sentences": [{"sentence": "a"'), rate])
+    llm, _ = client(stream)
+    seen: list[str] = []
+    with pytest.raises(LLMUnavailable, match="RateLimitError"):
+        llm.stream_json("s", "u", 5, on_text=seen.append)
+    assert seen and stream.closed
+
+
+def test_stream_json_provider_json_400_is_bad_json():
+    llm, _ = client(json_400())
+    with pytest.raises(LLMBadJSON) as info:
+        llm.stream_json("s", "u", 5, on_text=lambda t: None)
+    assert info.value.json_mode is True
+
+
+def test_stream_json_cut_off_reply_is_bad_json():
+    llm, _ = client(FakeStream([*pieces('{"sentences": [{"sen'), chunk(None, "length")]))
+    with pytest.raises(LLMBadJSON, match="cut off"):
+        llm.stream_json("s", "u", 5, on_text=lambda t: None)
+
+
+def test_stream_json_is_held_to_the_whole_timeout():
+    clock = Clock(0.0)
+
+    class Slow(FakeStream):
+        def __iter__(self):
+            for item in self.items:
+                clock.t += 2.0  # each piece takes 2 s
+                yield item
+
+    stream = Slow(pieces(json.dumps(GOOD), 3))
+    fake = FakeOpenAI(stream)
+    llm = LLMClient(model="m", max_output_tokens=800, client=fake, clock=clock)
+    with pytest.raises(LLMUnavailable, match="longer than 5 s"):
+        llm.stream_json("s", "u", 5, on_text=lambda t: None)
+    assert stream.closed
+
+
+def test_stream_answer_drafts_then_result():
+    from nyaya.answer.llm_client import stream_answer
+
+    answer = {
+        "sentences": [
+            {"sentence": "One.", "citations": []},
+            {"sentence": "Two.", "citations": []},
+        ],
+        "gaps": [],
+    }
+    llm, fake = client(FakeStream(pieces(json.dumps(answer), 4)))
+    events: list[dict] = []
+    clock = Clock()
+    result = stream_answer(
+        llm, "s", "u", started_at=clock(), settings=SETTINGS, on_event=events.append, clock=clock
+    )
+    assert result.output == answer and result.attempts == 1
+    assert events == [
+        {"type": "draft", "index": 0, "sentence": "One."},
+        {"type": "draft", "index": 1, "sentence": "Two."},
+    ]
+    assert fake.calls[0]["timeout"] == SETTINGS.timeouts.llm_s
+
+
+def test_stream_answer_falls_back_to_generate_answer():
+    from nyaya.answer.llm_client import stream_answer
+
+    boom = openai.APIConnectionError(request=REQ)
+    llm, fake = client(
+        FakeStream([*pieces('{"sentences": [{"sentence": "a"}'), boom]), reply(json.dumps(GOOD))
+    )
+    events: list[dict] = []
+    errors: list[str] = []
+    clock = Clock()
+    result = stream_answer(
+        llm,
+        "s",
+        "u",
+        started_at=clock(),
+        settings=SETTINGS,
+        on_event=events.append,
+        on_fallback=errors.append,
+        clock=clock,
+    )
+    assert result.output == GOOD
+    assert events == [{"type": "draft", "index": 0, "sentence": "a"}, {"type": "reset"}]
+    assert "APIConnectionError" in errors[0]
+    assert "stream" not in fake.calls[1]  # the fallback is the plain call
+
+
+def test_stream_answer_no_time_left():
+    from nyaya.answer.llm_client import stream_answer
+
+    llm, fake = client()
+    clock = Clock(1000.0)
+    with pytest.raises(LLMUnavailable):
+        stream_answer(
+            llm, "s", "u", started_at=0.0, settings=SETTINGS, on_event=lambda e: None, clock=clock
+        )
+    assert fake.calls == []

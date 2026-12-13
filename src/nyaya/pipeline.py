@@ -34,11 +34,17 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from nyaya.answer.citation_check import FindCitations, check
-from nyaya.answer.llm_client import JSONCompleter, LLMBadJSON, LLMUnavailable, generate_answer
+from nyaya.answer.llm_client import (
+    JSONCompleter,
+    LLMBadJSON,
+    LLMUnavailable,
+    generate_answer,
+    stream_answer,
+)
 from nyaya.answer.notices import notices
 from nyaya.answer.prompt import Passage, build_prompt, load_template
 from nyaya.config import Settings
@@ -175,6 +181,12 @@ class _Run:
     reranker_model: str = ""
     fallback_used: bool = False
     trace: dict[str, Any] = field(default_factory=dict)
+    # the router saw a citation (even one that then fell back to hybrid)
+    cited: bool = False
+    # the rewritten question that cleared the threshold (rewrite before refusal)
+    searched_as: str | None = None
+    # prefixed to stage names in `timed` ("retry_" for the search after a rewrite)
+    stage_prefix: str = ""
 
     @contextmanager
     def timed(self, stage: str) -> Iterator[None]:
@@ -182,7 +194,7 @@ class _Run:
         try:
             yield
         finally:
-            self.timings[stage] = round((self.deps.clock() - t0) * 1000, 3)
+            self.timings[self.stage_prefix + stage] = round((self.deps.clock() - t0) * 1000, 3)
 
     def _envelope(self, status: Status) -> dict[str, Any]:
         """The fields AskResponse and SearchResponse share."""
@@ -200,6 +212,7 @@ class _Run:
             "notices": notices(deps.settings),
             "route": self.route,
             "filters_applied": _filters_applied(self.request.filters),
+            "searched_as": self.searched_as,
             "versions": versions,
             "timings_ms": dict(self.timings),
         }
@@ -214,6 +227,12 @@ class _Run:
 
     def _write_trace(self, response: AskResponse) -> None:
         t = self.trace
+        # no column of their own (no migration): the rewrite before a refusal
+        # and a failed answer stream are kept in the rows_returned JSON
+        rows_returned = dict(t.get("rows_returned", {}))
+        for extra in ("rewrite", "stream_error"):
+            if t.get(extra) is not None:
+                rows_returned[extra] = t[extra]
         record = TraceRecord(
             request_id=self.request_id,
             question=self.request.question,
@@ -221,7 +240,7 @@ class _Run:
             filters=response.filters_applied,
             versions=response.versions.model_dump(),
             retrieved=t.get("retrieved", []),
-            rows_returned=t.get("rows_returned", {}),
+            rows_returned=rows_returned,
             top_score=t.get("top_score"),
             threshold=t.get("threshold"),
             status=response.status.value,
@@ -380,13 +399,18 @@ class _Retrieved:
     retrieved: tuple[dict[str, Any], ...] = ()
     reranker_model: str = ""
     fallback_used: bool = False
+    # the question these passages were retrieved and reranked for: the request's,
+    # or the rewritten one when a rewrite before refusal cleared the threshold
+    question: str = ""
+    # what the rewrite before refusal did (None: not tried); see `_rewrite_before_refusal`
+    rewrite: Mapping[str, Any] | None = None
 
     @property
     def chunks(self) -> list[ChunkRecord]:
         return [c for _, _, c in self.ranked]
 
 
-CacheKey = tuple[str, str, str]
+CacheKey = tuple[str, str, str, bool]
 
 
 class RetrievalCache:
@@ -412,7 +436,9 @@ class RetrievalCache:
     @staticmethod
     def key(index_version: str, request: AskRequest) -> CacheKey:
         filters = json.dumps(_filters_applied(request.filters), sort_keys=True)
-        return (index_version, " ".join(request.question.split()), filters)
+        # allow_rewrite is part of the key: an entry may hold a rewrite before refusal
+        question = " ".join(request.question.split())
+        return (index_version, question, filters, request.allow_rewrite)
 
     def get(self, key: CacheKey) -> _Retrieved | None:
         with self._lock:
@@ -437,10 +463,14 @@ class RetrievalCache:
             return len(self._items)
 
 
-def _search_and_rerank(run: _Run) -> _Retrieved:
-    """keyword + vector -> RRF -> link expansion -> fetch -> rerank -> top `final_k`."""
+def _search_and_rerank(run: _Run, question: str | None = None) -> _Retrieved:
+    """keyword + vector -> RRF -> link expansion -> fetch -> rerank -> top `final_k`.
+
+    `question` defaults to the request's (the rewrite before refusal passes its own).
+    """
     deps, r = run.deps, run.deps.settings.retrieval
-    question, filters = run.request.question, run.request.filters
+    question = run.request.question if question is None else question
+    filters = run.request.filters
 
     with run.timed("embed"):
         qvec = deps.encoder.encode_query(question)
@@ -453,7 +483,7 @@ def _search_and_rerank(run: _Run) -> _Retrieved:
         "vector": {"requested": r.vector_k, "returned": len(vec)},
     }
     if not kw and not vec:
-        return _Retrieved(candidates=False, rows_returned=rows_returned)
+        return _Retrieved(candidates=False, rows_returned=rows_returned, question=question)
 
     with run.timed("fusion"):
         fused = deps.rrf([kw, vec], r.rrf_k)
@@ -487,11 +517,17 @@ def _search_and_rerank(run: _Run) -> _Retrieved:
         retrieved=retrieved,
         reranker_model=run.reranker_model,
         fallback_used=run.fallback_used,
+        question=question,
     )
 
 
 def _retrieve(run: _Run, *, fill_cache: bool) -> _Retrieved:
-    """The hybrid retrieval shared by `ask` (reads the cache) and `search` (fills it)."""
+    """The hybrid retrieval shared by `ask` (reads the cache) and `search` (fills it).
+
+    The cached entry includes the rewrite before refusal, if one was tried, so
+    the /ask that follows a /search answers the question /search settled on
+    (the rewritten one, or none) without a second rewrite.
+    """
     cache = run.deps.retrieval_cache
     key = RetrievalCache.key(run.deps.index_version, run.request)
     found = None
@@ -499,14 +535,17 @@ def _retrieve(run: _Run, *, fill_cache: bool) -> _Retrieved:
         with run.timed("retrieval_cache"):
             found = cache.get(key)
     if found is None:
-        found = _search_and_rerank(run)
+        found = _rewrite_before_refusal(run, _search_and_rerank(run))
         if cache is not None and fill_cache:
             cache.put(key, found)
-    else:
-        run.reranker_model = found.reranker_model
-        run.fallback_used = found.fallback_used
+    run.reranker_model = found.reranker_model
+    run.fallback_used = found.fallback_used
     run.trace["rows_returned"] = found.rows_returned
     run.trace["retrieved"] = list(found.retrieved)
+    if found.rewrite is not None:
+        run.trace["rewrite"] = dict(found.rewrite)
+        if found.rewrite.get("rescued"):
+            run.searched_as = found.question
     return found
 
 
@@ -515,10 +554,81 @@ def _threshold(run: _Run) -> float:
     return deps.threshold_fallback if run.fallback_used else deps.threshold_primary
 
 
-def _hybrid(run: _Run) -> AskResponse:
-    deps, s = run.deps, run.deps.settings
+def _refused(run: _Run, got: _Retrieved) -> bool:
+    """The hybrid route will refuse: no candidates without filters, or a top
+    score below the threshold (`run.fallback_used` must match `got`)."""
+    if not got.candidates:
+        return not _filters_applied(run.request.filters)
+    if not got.ranked:
+        return True
+    return got.ranked[0][0] < _threshold(run)
+
+
+def _rewrite_before_refusal(run: _Run, got: _Retrieved) -> _Retrieved:
+    """One query rewrite before a refusal (`rewrite.before_refusal`, off by default).
+
+    When `got` would be refused, the question is rewritten once with the /rewrite
+    prompt and searched and reranked again. The retry is used only if it clears
+    the threshold (its own: primary or fallback reranker); otherwise the first
+    retrieval stands and the refusal with it. Skipped, with no LLM call, for a
+    citation, when the request says `allow_rewrite: false` (the page's plain
+    language mode has rewritten it already, or the reader asked for their exact
+    words), when no LLM is configured, and when less than
+    `rewrite.before_refusal_min_seconds_left` of `timeouts.request_s` is left.
+
+    The returned retrieval's `rewrite` records what happened, with both top
+    scores; it goes into the trace. Retry stage timings are named "retry_*".
+    """
+    deps = run.deps
+    cfg = deps.settings.rewrite
+    run.reranker_model, run.fallback_used = got.reranker_model, got.fallback_used
+    if not cfg.before_refusal or not _refused(run, got):
+        return got
+    if run.cited or not run.request.allow_rewrite or deps.llm is None:
+        return got
     question = run.request.question
+    before = got.ranked[0][0] if got.ranked else None
+    info: dict[str, Any] = {
+        "question": question,
+        "top_score_before": before,
+        "threshold_before": _threshold(run),
+        "rescued": False,
+    }
+    left = run.started_at + deps.settings.timeouts.request_s - deps.clock()
+    if left < cfg.before_refusal_min_seconds_left:
+        info["note"] = f"skipped: {left:.1f} s left"
+        return replace(got, rewrite=info)
+    with run.timed("rewrite"):
+        legal, note = _legal_question(question, deps, min(cfg.timeout_s, left))
+    info["rewritten"] = legal
+    if note is not None or " ".join(legal.split()) == " ".join(question.split()):
+        info["note"] = note or "the rewrite did not change the question"
+        return replace(got, rewrite=info)
+    run.reranker_model, run.fallback_used = "", False
+    run.stage_prefix = "retry_"
+    try:
+        retry = _search_and_rerank(run, legal)
+    except Exception as exc:  # the first retrieval stands
+        log.warning("search after the rewrite failed: %s", exc)
+        info["note"] = f"retry failed: {type(exc).__name__}: {exc}"
+        run.reranker_model, run.fallback_used = got.reranker_model, got.fallback_used
+        return replace(got, rewrite=info)
+    finally:
+        run.stage_prefix = ""
+    info["top_score_after"] = retry.ranked[0][0] if retry.ranked else None
+    info["threshold_after"] = _threshold(run)
+    if retry.candidates and not _refused(run, retry):
+        info["rescued"] = True
+        return replace(retry, rewrite=info)
+    run.reranker_model, run.fallback_used = got.reranker_model, got.fallback_used
+    return replace(got, rewrite=info)
+
+
+def _hybrid(run: _Run, on_event: Callable[[dict[str, Any]], None] | None = None) -> AskResponse:
+    deps, s = run.deps, run.deps.settings
     got = _retrieve(run, fill_cache=False)
+    # the question the passages were retrieved for (a rewrite may have replaced it)
+    question = got.question or run.request.question
     if not got.candidates:
         if _filters_applied(run.request.filters):
             return run.respond(Status.NO_MATCH_WITH_FILTERS)
@@ -540,9 +650,22 @@ def _hybrid(run: _Run) -> AskResponse:
         try:
             if deps.llm is None:
                 raise LLMUnavailable("answer LLM not configured")
-            result = generate_answer(
-                deps.llm, system, user, started_at=run.started_at, settings=s, clock=deps.clock
-            )
+            stream_json = getattr(deps.llm, "stream_json", None)
+            if on_event is not None and s.llm.stream and callable(stream_json):
+                result = stream_answer(
+                    deps.llm,  # type: ignore[arg-type]
+                    system,
+                    user,
+                    started_at=run.started_at,
+                    settings=s,
+                    on_event=on_event,
+                    on_fallback=lambda error: run.trace.__setitem__("stream_error", error),
+                    clock=deps.clock,
+                )
+            else:
+                result = generate_answer(
+                    deps.llm, system, user, started_at=run.started_at, settings=s, clock=deps.clock
+                )
         except (LLMUnavailable, LLMBadJSON) as exc:
             run.trace["llm_error"] = f"{type(exc).__name__}: {exc}"
             note = NOTE_LLM_INVALID if isinstance(exc, LLMBadJSON) else NOTE_LLM_UNAVAILABLE
@@ -588,8 +711,14 @@ def ask(
     *,
     request_id: str | None = None,
     started_at: float | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> AskResponse:
-    """Answer one request. `started_at` (deps.clock time) is when it arrived."""
+    """Answer one request. `started_at` (deps.clock time) is when it arrived.
+
+    `on_event` (POST /ask/stream, with `llm.stream` on): the answer is streamed
+    and each draft sentence, or a reset when the stream fails, goes to it as it
+    is written (see `stream_answer`). The returned response is the same either way.
+    """
     run = _Run(
         request=request,
         deps=deps,
@@ -600,11 +729,12 @@ def ask(
         with run.timed("route"):
             run.route = deps.route(request.question)
         if run.route is Route.CITATION_LOOKUP:
+            run.cited = True
             response = _lookup(run)
             if response is not None:
                 return response
             run.route = Route.HYBRID
-        return _hybrid(run)
+        return _hybrid(run, on_event)
     except InvalidFilter as exc:
         # a bad filter value is the caller's mistake: a clean error, not a crash
         run.trace["error"] = f"invalid filter: {exc}"
@@ -638,6 +768,7 @@ def search(
         with run.timed("route"):
             run.route = deps.route(request.question)
         if run.route is Route.CITATION_LOOKUP:
+            run.cited = True
             response = _search_lookup(run)
             if response is not None:
                 return response
@@ -678,25 +809,34 @@ def rewrite(request: RewriteRequest, deps: Deps) -> RewriteResponse:
 
     if deps.route(question) is Route.CITATION_LOOKUP:
         return respond(question, NOTE_REWRITE_CITATION)
+    legal, note = _legal_question(question, deps, cfg.timeout_s)
+    return respond(legal, note)
+
+
+def _legal_question(question: str, deps: Deps, timeout: float) -> tuple[str, str | None]:
+    """(legal research question, None), or (question, why not) when the LLM is
+    missing or fails or its reply is unusable. One LLM call with the rewrite
+    prompt; shared by /rewrite and the rewrite before refusal."""
+    cfg = deps.settings.rewrite
     if deps.llm is None:
-        return respond(question, NOTE_REWRITE_UNAVAILABLE)
+        return question, NOTE_REWRITE_UNAVAILABLE
     template = load_template(cfg.prompt)
     user = template.user.replace("{{question}}", question)
     try:
-        reply = deps.llm.complete_json(template.system, user, cfg.timeout_s)
+        reply = deps.llm.complete_json(template.system, user, timeout)
     except LLMUnavailable:
         log.warning("rewrite: LLM unavailable", exc_info=True)
-        return respond(question, NOTE_REWRITE_UNAVAILABLE)
+        return question, NOTE_REWRITE_UNAVAILABLE
     except LLMBadJSON:
         log.warning("rewrite: bad JSON", exc_info=True)
-        return respond(question, NOTE_REWRITE_INVALID)
+        return question, NOTE_REWRITE_INVALID
     legal = reply.get("legal_question")
     if not isinstance(legal, str):
-        return respond(question, NOTE_REWRITE_INVALID)
+        return question, NOTE_REWRITE_INVALID
     legal = " ".join(legal.split())
     if not legal or len(legal) > cfg.max_chars:
-        return respond(question, NOTE_REWRITE_INVALID)
-    return respond(legal)
+        return question, NOTE_REWRITE_INVALID
+    return legal, None
 
 
 def error_response(

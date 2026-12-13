@@ -680,6 +680,12 @@ body.has-results .notices { max-width: none; }
 .timings { margin: 0.4rem 0 0; font-variant-numeric: tabular-nums; }
 .timings span + span::before { content: ", "; }
 
+/* stream, then replace: unchecked draft sentences until the checked answer arrives */
+.draft { color: var(--muted); }
+.draft-note { margin: 0 0 0.6rem; font-size: var(--step--1); font-weight: 600; color: var(--stamp); }
+.draft-sentences { margin: 0; padding-left: 1.2rem; font-style: italic; }
+.draft-sentences li { margin-bottom: 0.45rem; }
+
 /* waiting for the answer: the two real stages */
 .pending { color: var(--muted); }
 .stages { margin: 0 0 1.25rem; padding: 0; list-style: none; }

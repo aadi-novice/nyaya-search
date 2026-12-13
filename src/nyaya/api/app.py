@@ -2,6 +2,8 @@
 
 Endpoints:
     POST /ask                                AskRequest -> AskResponse
+    POST /ask/stream                         AskRequest -> NDJSON events, then the
+                                             AskResponse (`llm.stream`; 404 when off)
     POST /search                             AskRequest -> SearchResponse (no LLM)
     POST /rewrite                            RewriteRequest -> RewriteResponse (one LLM
                                              call; the page's "Plain language" switch)
@@ -23,16 +25,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from nyaya.config import Settings, load_settings
@@ -63,6 +66,9 @@ class Backend(Protocol):
     """What the API needs from the rest of the system."""
 
     def ask(self, request: AskRequest) -> AskResponse: ...
+    def ask_stream(
+        self, request: AskRequest, on_event: Callable[[dict[str, Any]], None]
+    ) -> AskResponse: ...
     def search(self, request: AskRequest) -> SearchResponse: ...
     def rewrite(self, request: RewriteRequest) -> RewriteResponse: ...
     def get_judgment(self, path: str) -> JudgmentRecord | None: ...
@@ -96,6 +102,11 @@ class PipelineBackend:
 
     def ask(self, request: AskRequest) -> AskResponse:
         return self._pipeline.ask(request, self.deps)
+
+    def ask_stream(
+        self, request: AskRequest, on_event: Callable[[dict[str, Any]], None]
+    ) -> AskResponse:
+        return self._pipeline.ask(request, self.deps, on_event=on_event)
 
     def search(self, request: AskRequest) -> SearchResponse:
         return self._pipeline.search(request, self.deps)
@@ -203,6 +214,75 @@ def create_app(
             log.exception("trace write failed for request %s", resp.request_id)
         return resp
 
+    @app.post("/ask/stream", response_model=None)
+    async def ask_stream(request: AskRequest) -> StreamingResponse:
+        """Stream, then replace: NDJSON, one event per line.
+
+        {"type": "draft", "index": i, "sentence": "..."}  an unchecked sentence
+        {"type": "reset"}       the stream failed; drop the drafts (the answer is
+                                then written without streaming)
+        {"type": "final", "response": {...}}  the checked AskResponse, as /ask
+                                gives it; always the last line
+
+        Off (`llm.stream = false`): 404, and the page uses POST /ask.
+        """
+        if not settings.llm.stream:
+            raise HTTPException(404, "answer streaming is off (llm.stream)")
+        return StreamingResponse(_stream_events(request), media_type="application/x-ndjson")
+
+    async def _stream_events(request: AskRequest) -> AsyncIterator[str]:
+        started = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        def on_event(event: dict[str, Any]) -> None:  # called from the worker thread
+            loop.call_soon_threadsafe(queue.put_nowait, event)
+
+        def line(event: dict[str, Any]) -> str:
+            return json.dumps(event, ensure_ascii=False) + "\n"
+
+        task = asyncio.ensure_future(
+            asyncio.wait_for(asyncio.to_thread(backend.ask_stream, request, on_event), timeout_s)
+        )
+        getter: asyncio.Future[dict[str, Any]] | None = None
+        try:
+            while not task.done():
+                getter = asyncio.ensure_future(queue.get())
+                await asyncio.wait({task, getter}, return_when=asyncio.FIRST_COMPLETED)
+                if getter.done():
+                    yield line(getter.result())
+                else:
+                    getter.cancel()
+            while not queue.empty():
+                yield line(queue.get_nowait())
+            error = None
+            try:
+                resp = task.result()
+            except TimeoutError:
+                notice = ERROR_NOTICE_TIMEOUT.format(s=f"{timeout_s:g}")
+                error = f"timeout after {timeout_s:g} s"
+            except Exception as exc:
+                log.exception("pipeline failed (stream)")
+                notice = ERROR_NOTICE_FAILURE
+                error = f"{type(exc).__name__}: {exc}"
+            if error is not None:
+                elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+                resp = AskResponse(
+                    **_error_fields(
+                        backend, settings, uuid.uuid4().hex, request, notice, elapsed_ms
+                    )
+                )
+                try:
+                    await asyncio.to_thread(backend.write_trace, request, resp, error)
+                except Exception:
+                    log.exception("trace write failed for request %s", resp.request_id)
+            yield line({"type": "final", "response": resp.model_dump(mode="json")})
+        finally:
+            if getter is not None and not getter.done():
+                getter.cancel()
+            if not task.done():  # the client went away: stop waiting (the thread runs on)
+                task.cancel()
+
     @app.post("/search", response_model=SearchResponse, response_model_exclude_none=False)
     async def search(request: AskRequest) -> SearchResponse:
         started = time.perf_counter()
@@ -262,7 +342,14 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", **backend.health(), "notices": settings.notices}
+        # the page reads `stream` to choose POST /ask/stream over POST /ask
+        return {
+            "status": "ok",
+            **backend.health(),
+            "notices": settings.notices,
+            "stream": settings.llm.stream,
+            "rewrite_before_refusal": settings.rewrite.before_refusal,
+        }
 
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app
