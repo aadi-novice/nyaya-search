@@ -84,7 +84,12 @@ def test_apply_migrations_creates_schema_and_is_idempotent(conn):
     # second run applies nothing
     assert db.apply_migrations(connection) == []
     recorded = [r[0] for r in connection.execute("SELECT filename FROM schema_migrations")]
-    assert recorded == ["001_schema.sql", "002_trace_error.sql", "003_era_b.sql"]
+    assert recorded == [
+        "001_schema.sql",
+        "002_trace_error.sql",
+        "003_era_b.sql",
+        "004_cited.sql",
+    ]
 
 
 def test_generated_tsv_and_cascade(conn):
