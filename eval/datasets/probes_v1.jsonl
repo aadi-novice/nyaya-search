@@ -1,0 +1,20 @@
+{"id": "dev-0001", "question": "When may a constitutional court order a CBI investigation instead of leaving it to the state police?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "dev-0005", "question": "Should a High Court entertain a writ petition against a Debts Recovery Tribunal order when a statutory appeal is available?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "dev-0009", "question": "What canopy density and minimum area should be used to identify private forests on farmland?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "dev-0013", "question": "When does a criminal complaint amount to dressing up a purely civil property dispute as a crime?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "dev-0017", "question": "Is a second petition under Section 482 CrPC maintainable after an earlier quashing petition failed?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "dev-0021", "question": "Is a confessional FIR lodged by the accused himself admissible against him at trial?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "dev-0025", "question": "Can the husband's relatives be prosecuted for cruelty on a vague complaint lodged years after the divorce?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "dev-0029", "question": "Can a trial court separate one accused's trial from co-accused merely because he holds political office?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "dev-0033", "question": "Can a High Court quash a cheque bounce complaint on the ground that the underlying debt was time-barred?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "dev-0037", "question": "Does the period for challenging an arbitral award run as three calendar months or ninety days, and is the day of receipt excluded?", "expected": "answer", "source": "dev_draft_v0"}
+{"id": "unans-001", "question": "Is income from mining cryptocurrency on agricultural land exempt as agricultural income?", "expected": "refuse", "source": "unanswerable_v1"}
+{"id": "unans-005", "question": "Is a smart contract that executes automatically on a blockchain an arbitration agreement?", "expected": "refuse", "source": "unanswerable_v1"}
+{"id": "unans-009", "question": "Can a drone delivery operator be held liable in trespass for flying over private homes at low altitude?", "expected": "refuse", "source": "unanswerable_v1"}
+{"id": "unans-013", "question": "Is a quantum-encrypted message admissible without a certificate of authenticity?", "expected": "refuse", "source": "unanswerable_v1"}
+{"id": "unans-017", "question": "Is a tattoo design copied onto a video game character an infringement of the tattoo artist's copyright?", "expected": "refuse", "source": "unanswerable_v1"}
+{"id": "unans-021", "question": "Is a hot-air balloon operator a common carrier for passengers it flies?", "expected": "refuse", "source": "unanswerable_v1"}
+{"id": "unans-025", "question": "Does a lunar land deed sold online create any enforceable title?", "expected": "refuse", "source": "unanswerable_v1"}
+{"id": "unans-029", "question": "Does a clinical trial participant have a right to compensation for side effects discovered ten years later?", "expected": "refuse", "source": "unanswerable_v1"}
+{"id": "unans-033", "question": "Can a tenant claim adverse possession of a parking space in a commercial mall?", "expected": "refuse", "source": "unanswerable_v1"}
+{"id": "unans-037", "question": "Can a homeowners' association enforce a ban on keeping pet snakes in flats?", "expected": "refuse", "source": "unanswerable_v1"}

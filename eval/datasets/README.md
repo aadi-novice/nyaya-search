@@ -12,6 +12,7 @@ checked by `tests/test_eval_datasets.py`.
 | `dev_draft_v0.jsonl` | question | `scripts/draft_devset_v0.py` (a draft made before the index existed) | the author, until `dev_v1` exists |
 | `unanswerable_v1.jsonl` | question (`type: unanswerable`) | the author | `tune-threshold`, `answers`, CUJ 4 |
 | `phase1_smoke.jsonl` | smoke | the author | `nyaya-build load` (smoke check), Phase 1 verification |
+| `probes_v1.jsonl` | probe | `select_probes` in `src/nyaya/eval/probe.py` (from `dev_draft_v0` and `unanswerable_v1`) | `nyaya-eval probe`, `nyaya-build activate` (probe check) |
 | `adversarial_v1.jsonl` | adversarial | the author | `answers` (G9) |
 | `hand_labels_v1.jsonl` | hand label | the author (Phase 3) | `judge-validate` |
 | `test_v1.jsonl` (later) | question | from a different source | reporting only, never tuning |
@@ -75,6 +76,25 @@ paraphrase, its answer is the Held point, and it names no party.
     least `load.smoke_min_hits` (8) of the 10 count as hits. A question with
     a null `expected_path` counts as a hit (there is nothing to find), so at
     most two of the seven answerable questions may miss.
+
+## Probe format (`probes_v1.jsonl`)
+
+```json
+{"id": "dev-0005", "question": "...", "expected": "answer", "source": "dev_draft_v0"}
+```
+
+*   `expected`: `answer` (the top rerank score should reach the version's
+    stored threshold) or `refuse` (it should fall below it).
+*   `source`: the dataset the question (and its `id`) was copied from.
+*   `filters` (optional), as in the question format.
+*   **Selection rule:** each source file sorted by `id`, then every
+    `len // 10`-th question from the first, 10 per file. From
+    `dev_draft_v0` (44) that is dev-0001, 0005, ..., 0037 (`answer`); from
+    `unanswerable_v1` (40), unans-001, 005, ..., 037 (`refuse`).
+    `tests/test_eval_probe.py` re-applies the rule to the source files and
+    checks the committed file matches. The probes were picked without any
+    scores; in the 2026-11-17 answers run all 10 `answer` probes were
+    answered and all 10 `refuse` probes refused.
 
 ## Adversarial format (`adversarial_v1.jsonl`)
 

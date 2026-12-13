@@ -8,6 +8,8 @@ Subcommands and the phase in which each is first needed:
     size-steps      Phase 2   G4 size steps in temporary schemas
     bm25-trigger    Phase 2   Postgres full-text search against bm25s
     tune-threshold  Phase 2   refusal thresholds (G5)
+    probe           Phase 5   the stored threshold of an index version on a fixed
+                              probe set (read only; also run by `nyaya-build activate`)
     answers         Phase 3   G1, G2, G5, G8, G9 over the dev, unanswerable and
                               adversarial sets (resumable across days)
     latency         Phase 3   G7: p50 / p95 of a fixed query set, warm, one at a time
@@ -20,7 +22,7 @@ Subcommands and the phase in which each is first needed:
                               (no LLM, GPU or database; never a gate)
 
 Exit codes: 0 success; 1 a gate failed (size-steps, answers, latency,
-judge-validate); 2 usage or setup error (g6-holdout: also fewer in-scope PDFs
+judge-validate, probe); 2 usage or setup error (g6-holdout: also fewer in-scope PDFs
 than asked for). An `answers` session that stops
 early (free quota used up, or --limit) exits 0 and prints how to resume.
 """
@@ -103,6 +105,10 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument(
         "--rerank-candidates", type=int, default=None, help="default: retrieval.rerank_candidates"
     )
+
+    pr = sub.add_parser("probe", help="check a version's stored threshold on the probe set")
+    pr.add_argument("--index-version", default=None, help="default: the active version")
+    pr.add_argument("--dataset", type=Path, default=None, help="default: probe.dataset")
 
     a = sub.add_parser("answers", help="G1, G2, G5, G8, G9 answer evaluation (Phase 3)")
     a.add_argument("--dev", type=Path, default=DATASETS_DIR / "dev_v1.jsonl")
@@ -383,6 +389,19 @@ def cmd_tune_threshold(args: argparse.Namespace, settings: Settings) -> int:
         )
     _print({"run_id": run_id, "file": str(path), **metrics})
     return 0
+
+
+def cmd_probe(args: argparse.Namespace, settings: Settings) -> int:
+    from nyaya.eval.probe import probe_version
+    from nyaya.eval.wiring import active_version
+
+    with _connect(settings) as conn:
+        version = args.index_version or active_version(conn)
+        report, failures = probe_version(settings, conn, version, dataset=args.dataset)
+    _print(report)
+    for f in failures:
+        _log(f"probe failed: {f}")
+    return 1 if failures else 0
 
 
 # --- Phase 3 ------------------------------------------------------------------------------
@@ -830,6 +849,7 @@ COMMANDS = {
     "size-steps": cmd_size_steps,
     "bm25-trigger": cmd_bm25_trigger,
     "tune-threshold": cmd_tune_threshold,
+    "probe": cmd_probe,
     "answers": cmd_answers,
     "latency": cmd_latency,
     "judge-validate": cmd_judge_validate,

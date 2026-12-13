@@ -30,6 +30,7 @@ def test_every_design_subcommand_exists():
         "size-steps",
         "bm25-trigger",
         "tune-threshold",
+        "probe",
         "answers",
         "latency",
         "judge-validate",

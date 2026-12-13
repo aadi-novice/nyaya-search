@@ -301,6 +301,18 @@ class RagasCfg(_Section):
     embed_device: str = "cpu"
 
 
+class ProbeCfg(_Section):
+    """`nyaya-eval probe` and the activation gate: the stored threshold on a fixed set.
+
+    Both bounds are inclusive. With 10 questions per side the shares move in
+    steps of 0.1.
+    """
+
+    dataset: str = "eval/datasets/probes_v1.jsonl"  # relative to the repo root
+    min_correct_refusal_share: float = Field(default=0.7, ge=0, le=1)  # refuse probes refused
+    max_wrong_refusal_share: float = Field(default=0.3, ge=0, le=1)  # answer probes refused
+
+
 class Lawyer(_Section):
     sample_size: int
     seed: int
@@ -375,6 +387,7 @@ class Settings(_Section):
     latency: Latency
     answers: AnswersCfg = AnswersCfg()
     ragas: RagasCfg = RagasCfg()
+    probe: ProbeCfg = ProbeCfg()
     lawyer: Lawyer
     build: Build
     encoder_check: EncoderCheck
