@@ -40,10 +40,13 @@ class LLMUnavailable(LLMError):
 class LLMBadJSON(LLMError):
     """The reply was not a JSON object of the expected shape."""
 
-    def __init__(self, error: str, raw: str | None = None) -> None:
+    def __init__(self, error: str, raw: str | None = None, *, json_mode: bool = False) -> None:
         super().__init__(error)
         self.error = error
         self.raw = raw
+        # True when the provider's JSON mode itself rejected the reply; the
+        # repair is then sent without JSON mode (see `generate_answer`)
+        self.json_mode = json_mode
 
 
 class JSONCompleter(Protocol):
@@ -55,6 +58,8 @@ class JSONCompleter(Protocol):
         user: str,
         timeout: float,
         history: Sequence[dict[str, str]] = (),
+        *,
+        json_mode: bool | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -128,7 +133,10 @@ class LLMClient:
         user: str,
         timeout: float,
         history: Sequence[dict[str, str]] = (),
+        *,
+        json_mode: bool | None = None,
     ) -> dict[str, Any]:
+        """One call. `json_mode` overrides the client's setting for this call."""
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -141,7 +149,7 @@ class LLMClient:
             "max_tokens": self.max_output_tokens,
             "timeout": timeout,
         }
-        if self.json_mode:
+        if self.json_mode if json_mode is None else json_mode:
             kwargs["response_format"] = {"type": "json_object"}
         if self.reasoning_effort:
             kwargs["reasoning_effort"] = self.reasoning_effort
@@ -189,6 +197,7 @@ def provider_json_failure(exc: openai.BadRequestError) -> LLMBadJSON | None:
     return LLMBadJSON(
         f"the provider rejected the reply as invalid JSON ({body['code']})",
         raw if isinstance(raw, str) and raw else None,
+        json_mode=True,
     )
 
 
@@ -257,5 +266,14 @@ def generate_answer(
         *([{"role": "assistant", "content": first.raw}] if first.raw else []),
         {"role": "user", "content": REPAIR_MESSAGE.format(error=first.error)},
     ]
-    obj = llm.complete_json(system, user, timeout=min(t.llm_s, left), history=history)
+    if first.json_mode:
+        # Measured on Groq (2026-12-13): with JSON mode, gpt-oss-120b spent 873
+        # reasoning tokens and was cut off at max_output_tokens; the same prompt
+        # without it used 117 and returned a valid object. The prompt already
+        # asks for the JSON object only, and `parse_json_object` checks it.
+        obj = llm.complete_json(
+            system, user, timeout=min(t.llm_s, left), history=history, json_mode=False
+        )
+    else:
+        obj = llm.complete_json(system, user, timeout=min(t.llm_s, left), history=history)
     return LLMResult(validate_answer_shape(obj), attempts=2, repaired=True)

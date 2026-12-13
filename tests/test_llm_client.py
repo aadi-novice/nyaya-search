@@ -311,3 +311,25 @@ def test_provider_json_rejection_is_repaired_without_an_empty_assistant_turn():
     repair_msgs = fake.calls[1]["messages"]
     assert [m["role"] for m in repair_msgs] == ["system", "user", "user"]
     assert "not valid" in repair_msgs[2]["content"]
+
+
+def test_repair_after_provider_json_rejection_drops_json_mode():
+    llm, fake = client(json_400(), reply(json.dumps(GOOD)))
+    clock = Clock()
+    generate_answer(llm, "s", "u", started_at=clock(), settings=SETTINGS, clock=clock)
+    assert fake.calls[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in fake.calls[1]
+
+
+def test_repair_after_an_ordinary_bad_reply_keeps_json_mode():
+    llm, fake = client(reply("oops"), reply(json.dumps(GOOD)))
+    clock = Clock()
+    generate_answer(llm, "s", "u", started_at=clock(), settings=SETTINGS, clock=clock)
+    assert fake.calls[1]["response_format"] == {"type": "json_object"}
+
+
+def test_json_mode_can_be_switched_on_for_one_call():
+    fake = FakeOpenAI(reply("{}"))
+    llm = LLMClient(model="m", max_output_tokens=800, client=fake, json_mode=False)
+    llm.complete_json("s", "u", timeout=1, json_mode=True)
+    assert fake.calls[0]["response_format"] == {"type": "json_object"}

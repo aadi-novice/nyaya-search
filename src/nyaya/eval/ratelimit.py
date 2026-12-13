@@ -157,13 +157,19 @@ class RateLimitedCompleter:
         user: str,
         timeout: float,
         history: Sequence[dict[str, str]] = (),
+        *,
+        json_mode: bool | None = None,
     ) -> dict[str, Any]:
+        # passed on only when set, so inner completers without it keep working
+        extra = {} if json_mode is None else {"json_mode": json_mode}
         attempt = 0
         while True:
             self.throttle.wait()
             self.calls += 1
             try:
-                out = self.inner.complete_json(system, user, timeout=timeout, history=history)
+                out = self.inner.complete_json(
+                    system, user, timeout=timeout, history=history, **extra
+                )
             except LLMBadJSON:
                 self._count()
                 raise
