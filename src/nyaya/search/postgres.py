@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 
 from nyaya.config import OutcomeMap, Settings
-from nyaya.contracts import ChunkRecord, Filters, JudgmentRecord, SearchHit
+from nyaya.contracts import ChunkRecord, CitedCase, Filters, JudgmentRecord, SearchHit
 from nyaya.search.bm25 import Bm25Index
 from nyaya.text.normalize import normalize_judge, normalize_text
 
@@ -297,6 +297,47 @@ def row_to_judgment(row: Sequence[Any]) -> JudgmentRecord:
     return JudgmentRecord.model_validate(data)
 
 
+CITED_COLUMNS = (
+    "ordinal",
+    "case_name",
+    "citation",
+    "scr_norm",
+    "neutral_norm",
+    "treatment",
+    "para",
+    "target_path",
+    "target_title",
+)
+
+# The cited cases of one judgment, each resolved to a judgment of the same
+# index version by an exact SCR alias (else a neutral one). Aliases are unique
+# per kind (build_alias_rows drops colliding ones), so LIMIT 1 only orders
+# SCR before neutral. A self-citation is never linked.
+CITED_TARGET_JOIN = """
+LEFT JOIN LATERAL (
+    SELECT a.path FROM aliases a
+    WHERE a.index_version = c.index_version AND a.path <> c.path
+      AND ((a.kind = 'scr' AND a.alias_norm = c.scr_norm)
+        OR (a.kind = 'neutral' AND a.alias_norm = c.neutral_norm))
+    ORDER BY (a.kind = 'scr') DESC, a.path
+    LIMIT 1
+) t ON true
+"""
+CITED_SQL = f"""
+SELECT c.ordinal, c.case_name, c.citation, c.scr_norm, c.neutral_norm, c.treatment, c.para,
+       t.path, j.title
+FROM cited_cases c
+{CITED_TARGET_JOIN}
+LEFT JOIN judgments j ON j.index_version = c.index_version AND j.path = t.path
+WHERE c.index_version = %s AND c.path = %s
+ORDER BY c.ordinal
+"""
+
+
+def row_to_cited(row: Sequence[Any]) -> CitedCase:
+    return CitedCase.model_validate(dict(zip(CITED_COLUMNS, row, strict=True)))
+
+
 # --- engine -----------------------------------------------------------------------
 
 
@@ -439,6 +480,11 @@ class PostgresSearch:
             (self.index_version, path),
         ).fetchone()
         return row_to_judgment(row) if row else None
+
+    def cited_cases(self, path: str) -> list[CitedCase]:
+        """The cases `path` cites, in printed order, linked where loaded (GET /judgment)."""
+        rows = self.conn.execute(CITED_SQL, (self.index_version, path)).fetchall()
+        return [row_to_cited(r) for r in rows]
 
     def resolve_alias(self, canonical: str) -> str | None:
         row = self.conn.execute(

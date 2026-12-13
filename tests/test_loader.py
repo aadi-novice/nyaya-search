@@ -394,9 +394,18 @@ def test_load_flow_success(tmp_path, settings):
         "aliases": 1,
         "links": 0,
         "refs": 1,
+        "cited_cases": 0,
     }
     tables = [sql.split()[1] for sql, _ in conn.copies]
-    assert tables == ["judgments", "chunks", "chunk_vectors", "aliases", "links", "refs"]
+    assert tables == [
+        "judgments",
+        "chunks",
+        "chunk_vectors",
+        "aliases",
+        "links",
+        "refs",
+        "cited_cases",
+    ]
     insert_sql, insert_params = next(e for e in conn.executed if "INSERT INTO" in e[0])
     assert "'building'" in insert_sql
     assert insert_params[0] == "v1"
@@ -505,3 +514,72 @@ def test_new_version_inherits_the_active_thresholds(settings):
         settings.refusal.threshold_qwen,
         settings.refusal.threshold_cohere,
     )
+
+
+# --- cited cases --------------------------------------------------------------------------
+
+CITED_TEXT = (
+    "Headnote. [Para 4]\nCase Law Reference\n"
+    "[2019] 9 SCR 1036 relied on Para 4\n(2009) 14 SCC 201 referred to Para 7\n"
+    "CIVIL APPELLATE JURISDICTION: Civil Appeal No. 1 of 2020.\n"
+)
+
+
+def test_read_build_parses_cited_when_the_year_has_no_file(tmp_path):
+    write_build(tmp_path, CHUNKS)
+    judgment_df(["2025_1_230_238", "2025_2_1_9"], clean_text=[CITED_TEXT, "no list"]).to_parquet(
+        tmp_path / "judgments" / "2025.parquet"
+    )
+    data = ld.read_build(tmp_path, DIM)
+    assert [(r[0], r[1], r[4], r[6]) for r in data.cited] == [
+        ("2025_1_230_238", 0, "scr:2019:9:1036", "relied on"),
+        ("2025_1_230_238", 1, None, "referred to"),
+    ]
+
+
+def test_read_build_reads_the_cited_file(tmp_path):
+    write_build(tmp_path, CHUNKS)
+    (tmp_path / "cited").mkdir()
+    row = (
+        "2025_2_1_9",
+        0,
+        "A v. B",
+        "[2019] 9 SCR 1036",
+        "scr:2019:9:1036",
+        None,
+        "followed",
+        None,
+    )
+    pd.DataFrame([row], columns=list(ld.CITED_COLUMNS), dtype=object).to_parquet(
+        tmp_path / "cited" / "2025.parquet"
+    )
+    assert ld.read_build(tmp_path, DIM).cited == [row]
+
+
+def test_backfill_cited_replaces_the_versions_rows():
+    texts = [("2025_1_230_238", CITED_TEXT), ("2025_2_1_9", "no list")]
+
+    def responder(sql, params):
+        if "FROM index_versions" in sql:
+            return [(1,)]
+        if sql.startswith("SELECT path FROM judgments"):
+            return [(p,) for p, _ in texts]
+        if "clean_text FROM judgments" in sql:
+            return [t for t in texts if t[0] in params[1]]
+        if "count(*)" in sql:
+            return [(2, 1, 1)]
+        return []
+
+    conn = FakeConn(responder)
+    out = ld.backfill_cited(conn, "v1", batch=1)
+    assert out == {"judgments": 2, "citing_judgments": 1, "rows": 2, "with_scr": 1, "linked": 1}
+    sqls = [sql for sql, _ in conn.executed]
+    assert any(s.startswith("DELETE FROM cited_cases") for s in sqls)
+    assert all(p == "v1" for p in (params[0] for _, params in conn.executed if params))
+    (_, copied), (_, empty) = conn.copies
+    assert [r[:2] for r in copied] == [("v1", "2025_1_230_238")] * 2 and empty == []
+
+
+def test_backfill_cited_unknown_version():
+    with pytest.raises(LookupError):
+        ld.backfill_cited(FakeConn(lambda sql, params: []), "nope")

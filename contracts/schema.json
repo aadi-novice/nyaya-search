@@ -375,6 +375,110 @@
       "title": "Citation",
       "type": "object"
     },
+    "CitedCase": {
+      "additionalProperties": false,
+      "description": "One case a judgment cites, from its \"Case Law Cited\" (Era D) or \"Case Law\nReference\" (Era C) list; served in `cited` by GET /judgment/{path}.\n\n`target_path` is the cited judgment when its SCR or neutral citation names a\njudgment loaded in the same index version; otherwise null (most cited cases\nare older than the loaded years).",
+      "properties": {
+        "case_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Case Name"
+        },
+        "citation": {
+          "title": "Citation",
+          "type": "string"
+        },
+        "neutral_norm": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Neutral Norm"
+        },
+        "ordinal": {
+          "title": "Ordinal",
+          "type": "integer"
+        },
+        "para": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Para"
+        },
+        "scr_norm": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scr Norm"
+        },
+        "target_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Path"
+        },
+        "target_title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Title"
+        },
+        "treatment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Treatment"
+        }
+      },
+      "required": [
+        "ordinal",
+        "citation"
+      ],
+      "title": "CitedCase",
+      "type": "object"
+    },
     "Era": {
       "enum": [
         "b",

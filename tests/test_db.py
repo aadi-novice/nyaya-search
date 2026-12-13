@@ -20,6 +20,7 @@ EXPECTED_TABLES = {
     "aliases",
     "links",
     "refs",
+    "cited_cases",
     "traces",
     "eval_runs",
     "schema_migrations",
@@ -61,7 +62,12 @@ def conn():
 def test_apply_migrations_creates_schema_and_is_idempotent(conn):
     connection, schema = conn
     applied = db.apply_migrations(connection)
-    assert applied == ["001_schema.sql", "002_trace_error.sql", "003_era_b.sql"]
+    assert applied == [
+        "001_schema.sql",
+        "002_trace_error.sql",
+        "003_era_b.sql",
+        "004_cited.sql",
+    ]
     tables = {
         r[0]
         for r in connection.execute(

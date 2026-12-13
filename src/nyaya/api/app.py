@@ -7,7 +7,8 @@ Endpoints:
     POST /search                             AskRequest -> SearchResponse (no LLM)
     POST /rewrite                            RewriteRequest -> RewriteResponse (one LLM
                                              call; the page's "Plain language" switch)
-    GET  /judgment/{path}?highlight=chunk_id JudgmentRecord + the chunk's span
+    GET  /judgment/{path}?highlight=chunk_id JudgmentRecord + the chunk's span + the
+                                             cases it cites (`cited`, CitedCase list)
     GET  /health                             active version, models, fallback
     /                                        the static page in web/
 
@@ -43,6 +44,7 @@ from nyaya.contracts import (
     AskRequest,
     AskResponse,
     ChunkRecord,
+    CitedCase,
     JudgmentRecord,
     RewriteRequest,
     RewriteResponse,
@@ -73,6 +75,7 @@ class Backend(Protocol):
     def rewrite(self, request: RewriteRequest) -> RewriteResponse: ...
     def get_judgment(self, path: str) -> JudgmentRecord | None: ...
     def get_chunk(self, chunk_id: str) -> ChunkRecord | None: ...
+    def get_cited(self, path: str) -> list[CitedCase]: ...
     def health(self) -> dict[str, Any]: ...
     def versions(self) -> Versions: ...
     def write_trace(
@@ -120,6 +123,15 @@ class PipelineBackend:
     def get_chunk(self, chunk_id: str) -> ChunkRecord | None:
         chunks = self.deps.engine.get_chunks([chunk_id])
         return chunks[0] if chunks else None
+
+    def get_cited(self, path: str) -> list[CitedCase]:
+        # optional on the reader page: a database without migration 004 (or any
+        # other failure here) shows the judgment without its cited cases
+        try:
+            return self.deps.engine.cited_cases(path)
+        except Exception:
+            log.warning("cited cases unavailable for %s", path, exc_info=True)
+            return []
 
     def health(self) -> dict[str, Any]:
         return dict(self.deps.health())
@@ -338,7 +350,8 @@ def create_app(
                 "char_start": chunk.char_start,
                 "char_end": chunk.char_end,
             }
-        return {**record.model_dump(mode="json"), "highlight": span}
+        cited = [c.model_dump(mode="json") for c in backend.get_cited(path)]
+        return {**record.model_dump(mode="json"), "highlight": span, "cited": cited}
 
     @app.get("/health")
     def health() -> dict[str, Any]:

@@ -205,6 +205,26 @@ class JudgmentRecord(Contract):
     position_map: list[tuple[int, int]] | None = None
 
 
+class CitedCase(Contract):
+    """One case a judgment cites, from its "Case Law Cited" (Era D) or "Case Law
+    Reference" (Era C) list; served in `cited` by GET /judgment/{path}.
+
+    `target_path` is the cited judgment when its SCR or neutral citation names a
+    judgment loaded in the same index version; otherwise null (most cited cases
+    are older than the loaded years).
+    """
+
+    ordinal: int
+    case_name: str | None = None  # null in Era C, which prints citations only
+    citation: str
+    scr_norm: str | None = None
+    neutral_norm: str | None = None
+    treatment: str | None = None  # lowercase, e.g. "relied on", "referred to"
+    para: str | None = None  # the citing judgment's paragraph(s), Era C only
+    target_path: str | None = None
+    target_title: str | None = None
+
+
 # --- answers ---------------------------------------------------------------------
 
 
@@ -377,6 +397,7 @@ SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     PassageRef,
     Citation,
     JudgmentRecord,
+    CitedCase,
     AnswerSentence,
     UnverifiedSentence,
     AskRequest,

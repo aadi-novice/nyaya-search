@@ -6,7 +6,7 @@ step 8 "Load", file 29).
 1. inserts the `index_versions` row as `building`, with `threshold_qwen` and
    `threshold_cohere` seeded from `refusal.*`;
 2. COPYs, in order: judgments, chunks, vectors, aliases (only for the paths
-   just loaded), links, refs;
+   just loaded), links, refs, cited_cases;
 3. refreshes planner statistics. The HNSW and GIN indexes are defined once by
    the migration over the shared tables and are maintained as rows arrive;
    dropping them per load would also take them away from the active version;
@@ -30,6 +30,8 @@ limits the per-year files read):
     aliases.parquet             alias_norm, kind, path
     links/<year>.parquet        from_chunk_id, to_chunk_id
     refs/<year>.parquet         path, kind, value, value_norm
+    cited/<year>.parquet        CITED_COLUMNS (nyaya.link.cited); a year without
+                                this file is parsed from the judgments' clean_text
     chunk_metrics.json          paragraph_integrity, size_compliance, over_model_limit
 """
 
@@ -38,7 +40,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -49,6 +51,7 @@ import pandas as pd
 
 from nyaya.config import Settings
 from nyaya.contracts import ChunkRecord, Filters, Route
+from nyaya.link import cited
 from nyaya.search.interface import SearchEngine
 from nyaya.search.retrieve import QueryEmbedder, RerankService, hybrid_retrieve
 from nyaya.search.router import lookup_canonicals, route
@@ -103,6 +106,7 @@ CHUNK_LOAD_COLUMNS = (
 ALIAS_COLUMNS = ("alias_norm", "kind", "path")
 LINK_COLUMNS = ("from_chunk_id", "to_chunk_id")
 REF_COLUMNS = ("path", "kind", "value", "value_norm")
+CITED_COLUMNS = cited.CITED_COLUMNS
 
 
 class LoadCheckFailed(Exception):
@@ -251,6 +255,7 @@ class BuildData:
     aliases: list[tuple]
     links: list[tuple]
     refs: list[tuple]
+    cited: list[tuple] = field(default_factory=list)
 
     @property
     def paths(self) -> set[str]:
@@ -265,7 +270,16 @@ def read_build(build_dir: Path | str, dim: int, years: Iterable[int] | None = No
     jfiles = _year_files(build / "judgments", ".parquet", years)
     if not jfiles:
         raise ValueError(f"{build / 'judgments'}: no judgment files")
-    judgments = [r for f in jfiles for r in judgment_rows(pd.read_parquet(f))]
+    judgments: list[dict[str, Any]] = []
+    cited_rows: list[tuple] = []
+    for f in jfiles:
+        year_rows = judgment_rows(pd.read_parquet(f))
+        judgments.extend(year_rows)
+        cited_file = build / "cited" / f.name
+        if cited_file.exists():
+            cited_rows.extend(_read_parquets([cited_file], CITED_COLUMNS))
+        else:  # a build from before cited/ existed: parse the clean text (CPU, fast)
+            cited_rows.extend(cited_rows_for(year_rows))
     seen: set[str] = set()
     for j in judgments:
         if j["path"] in seen:
@@ -281,7 +295,15 @@ def read_build(build_dir: Path | str, dim: int, years: Iterable[int] | None = No
     aliases = [a for a in aliases if a[2] in seen]
     links = _read_parquets(_year_files(build / "links", ".parquet", years), LINK_COLUMNS)
     refs = _read_parquets(_year_files(build / "refs", ".parquet", years), REF_COLUMNS)
-    return BuildData(judgments, chunks, ids, vectors, aliases, links, refs)
+    return BuildData(judgments, chunks, ids, vectors, aliases, links, refs, cited_rows)
+
+
+def cited_rows_for(judgments: Iterable[Mapping[str, Any]]) -> list[tuple]:
+    """CITED_COLUMNS rows parsed from each judgment's `clean_text`."""
+    rows: list[tuple] = []
+    for j in judgments:
+        rows.extend(e.row(j["path"]) for e in cited.parse_cited(j.get("clean_text")))
+    return rows
 
 
 # --- checks (pure) ------------------------------------------------------------------------
@@ -493,7 +515,65 @@ def copy_build(conn: Any, version: str, data: BuildData) -> dict[str, int]:
         counts["refs"] = _copy(
             cur, "refs", ("index_version", *REF_COLUMNS), ((version, *r) for r in data.refs)
         )
+        counts["cited_cases"] = _copy(
+            cur,
+            "cited_cases",
+            ("index_version", *CITED_COLUMNS),
+            ((version, *r) for r in data.cited),
+        )
     return counts
+
+
+def backfill_cited(conn: Any, version: str, *, batch: int = 500) -> dict[str, int]:
+    """Refill `cited_cases` of an existing `version` from `judgments.clean_text`.
+
+    CPU only: no PDF is parsed and nothing is embedded. Idempotent: the
+    version's rows are deleted and inserted again in one transaction. Returns
+    counts, including how many cited cases link to a loaded judgment.
+    """
+    from nyaya.search.postgres import CITED_TARGET_JOIN
+
+    if conn.execute("SELECT 1 FROM index_versions WHERE id = %s", (version,)).fetchone() is None:
+        raise LookupError(f"index version {version!r} not found")
+    paths = [
+        r[0]
+        for r in conn.execute(
+            "SELECT path FROM judgments WHERE index_version = %s AND clean_text IS NOT NULL"
+            " ORDER BY path",
+            (version,),
+        ).fetchall()
+    ]
+    rows = 0
+    citing: set[str] = set()
+    with conn.transaction():
+        conn.execute("DELETE FROM cited_cases WHERE index_version = %s", (version,))
+        for i in range(0, len(paths), batch):
+            texts = conn.execute(
+                "SELECT path, clean_text FROM judgments WHERE index_version = %s"
+                " AND path = ANY(%s)",
+                (version, paths[i : i + batch]),
+            ).fetchall()
+            part = cited_rows_for({"path": p, "clean_text": t} for p, t in texts)
+            citing.update(r[0] for r in part)
+            with conn.cursor() as cur:
+                rows += _copy(
+                    cur,
+                    "cited_cases",
+                    ("index_version", *CITED_COLUMNS),
+                    ((version, *r) for r in part),
+                )
+    stats = conn.execute(
+        "SELECT count(*), count(c.scr_norm), count(t.path) FROM cited_cases c"
+        f" {CITED_TARGET_JOIN} WHERE c.index_version = %s",
+        (version,),
+    ).fetchone()
+    return {
+        "judgments": len(paths),
+        "citing_judgments": len(citing),
+        "rows": rows,
+        "with_scr": int(stats[1]) if stats else 0,
+        "linked": int(stats[2]) if stats else 0,
+    }
 
 
 def db_id_check(conn: Any, version: str) -> list[str]:

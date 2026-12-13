@@ -902,6 +902,40 @@ function fact(term, value) {
   return [el("dt", { text: term }), el("dd", { text: value })];
 }
 
+// The cases this judgment cites (`cited` from GET /judgment), grouped by how the
+// court treated them, in printed order. A case loaded in this index links to it
+// in the reader; the others are plain text.
+function citedItem(c) {
+  const label = c.case_name || (c.target_path && c.target_title) || c.citation;
+  const name = c.target_path
+    ? el("a", { href: "/judgment/" + encodeURIComponent(c.target_path), text: label })
+    : el("span", { className: "cited-name", text: label });
+  const rest = [];
+  if (label !== c.citation && c.citation) rest.push(c.citation);
+  if (c.para) rest.push("para " + c.para);
+  return el("li", null, [name, rest.length ? el("span", { className: "cited-cite", text: rest.join(", ") }) : null]);
+}
+
+function citedSection(cited) {
+  if (!cited || !cited.length) return null;
+  const groups = new Map();
+  for (const c of cited) {
+    const key = c.treatment || "other";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  }
+  const linked = cited.filter((c) => c.target_path).length;
+  const summary = "Cases cited (" + cited.length + (linked ? ", " + linked + " in this collection" : "") + ")";
+  const body = [];
+  for (const [treatment, items] of groups) {
+    body.push(
+      el("h2", { className: "cited-treatment", text: treatment.charAt(0).toUpperCase() + treatment.slice(1) }),
+      el("ul", { className: "cited-list" }, items.map(citedItem)),
+    );
+  }
+  return el("details", { className: "cited" }, [el("summary", { text: summary }), ...body]);
+}
+
 async function showJudgment() {
   $("ask-view").hidden = true;
   $("judgment-view").hidden = false;
@@ -940,6 +974,8 @@ async function showJudgment() {
       ...fact("Disposal", j.disposal),
     ]),
   );
+  const cited = citedSection(j.cited);
+  if (cited) box.append(cited);
   if (!j.clean_text) {
     box.append(el("p", { className: "note", text: "No PDF text is available for this judgment." }));
     return;

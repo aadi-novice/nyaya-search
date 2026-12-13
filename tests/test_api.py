@@ -24,6 +24,7 @@ from nyaya.contracts import (
     AskResponse,
     ChunkRecord,
     Citation,
+    CitedCase,
     JudgmentRecord,
     OpinionType,
     PassageRef,
@@ -143,6 +144,25 @@ JUDGMENT = JudgmentRecord(
     pages=9,
     clean_text="Header text. 13. The dispute is civil in nature.",
 )
+CITED = [
+    CitedCase(
+        ordinal=0,
+        case_name="Kunhayammed v. State of Kerala",
+        citation="[2000] Supp. 1 SCR 538 : (2000) 6 SCC 359",
+        scr_norm="scr:2000:s1:538",
+        treatment="relied on",
+    ),
+    CitedCase(
+        ordinal=1,
+        case_name="Surinder Pal Soni v. Sohan Lal",
+        citation="[2019] 9 SCR 1036",
+        scr_norm="scr:2019:9:1036",
+        treatment="referred to",
+        target_path="2019_9_1036_1050",
+        target_title="SURINDER PAL SONI versus SOHAN LAL",
+    ),
+]
+
 CHUNK = ChunkRecord(
     chunk_id="2025_1_230_238#judgment#014",
     judgment_id="2025_1_230_238",
@@ -244,6 +264,9 @@ class FakeBackend:
 
     def get_chunk(self, chunk_id: str) -> ChunkRecord | None:
         return CHUNK if chunk_id == CHUNK.chunk_id else None
+
+    def get_cited(self, path: str) -> list[CitedCase]:
+        return CITED if path == JUDGMENT.path else []
 
     def health(self) -> dict[str, Any]:
         return {"active_version": "v2025", "models_loaded": True, "fallback_configured": False}
@@ -447,7 +470,10 @@ def test_judgment_with_highlight(client: TestClient) -> None:
     data = r.json()
     assert data["title"] == JUDGMENT.title
     assert data["highlight"] == {"chunk_id": CHUNK.chunk_id, "char_start": 13, "char_end": 48}
-    JudgmentRecord.model_validate({k: v for k, v in data.items() if k != "highlight"})
+    JudgmentRecord.model_validate(
+        {k: v for k, v in data.items() if k not in ("highlight", "cited")}
+    )
+    assert [CitedCase.model_validate(c) for c in data["cited"]] == CITED
 
 
 def test_judgment_without_highlight(client: TestClient) -> None:
@@ -625,6 +651,11 @@ def test_pipeline_backend_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
         def get_chunks(self, ids: list[str]) -> list[ChunkRecord]:
             return [CHUNK] if ids == [CHUNK.chunk_id] else []
 
+        def cited_cases(self, path: str) -> list[CitedCase]:
+            if path == "broken":
+                raise RuntimeError('relation "cited_cases" does not exist')
+            return CITED
+
     class Deps:
         engine = Engine()
         connect = "connect-fn"
@@ -663,6 +694,8 @@ def test_pipeline_backend_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
     assert b.health() == {"active_version": "v2025"}
     assert b.versions() == versions()
     b.write_trace(req, ANSWERED, "timeout")
+    assert b.get_cited(JUDGMENT.path) == CITED
+    assert b.get_cited("broken") == []  # the reader still opens without migration 004
     assert calls == [("ask", deps), ("trace", "connect-fn", ("record", "timeout"))]
 
 
@@ -839,3 +872,65 @@ def test_page_reads_the_event_stream() -> None:
     assert got["cut"] == {"failed": True}  # no final event
     assert got["down"] == {"failed": True}
     assert got["shown"][:3] == [["One — धारा."], [], ["Two."]]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+def test_reader_groups_cited_cases_and_links_only_loaded_ones() -> None:
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    fake_dom = (
+        "class N { constructor(t) { this.tag = t; this.children = []; this.attrs = {};"
+        " this.textContent = ''; this.className = ''; }"
+        " setAttribute(k, v) { this.attrs[k] = v; } append(...c) { this.children.push(...c); }"
+        " addEventListener() {} }\n"
+        "const document = { createElement: (t) => new N(t), createTextNode: (s) => ({ s }) };\n"
+    )
+    cited = [c.model_dump(mode="json") for c in CITED] + [
+        {"ordinal": 2, "citation": "[2007] (9) SCR 1113", "treatment": "relied on", "para": "27"}
+    ]
+    script = (
+        fake_dom
+        + _js_function(js, "el")
+        + _js_function(js, "citedItem")
+        + _js_function(js, "citedSection")
+        + f"\nconst d = citedSection({json.dumps(cited)});"
+        + "\nconst out = { summary: d.children[0].textContent, groups: [] };"
+        + "\nfor (const n of d.children.slice(1)) {"
+        + "\n  if (n.tag === 'h2') out.groups.push({ name: n.textContent, items: [] });"
+        + "\n  else out.groups[out.groups.length - 1].items = n.children.map((li) =>"
+        + "\n    [li.children[0].tag, li.children[0].attrs.href || null,"
+        + "\n     li.children[0].textContent,"
+        + "\n     li.children[1] ? li.children[1].textContent : null]);"
+        + "\n}"
+        + "\nconsole.log(JSON.stringify(out));"
+    )
+    out = json.loads(
+        subprocess.run(
+            ["node", "-e", script], capture_output=True, text=True, check=True, timeout=30
+        ).stdout
+    )
+    assert out["summary"] == "Cases cited (3, 1 in this collection)"
+    assert out["groups"] == [
+        {
+            "name": "Relied on",
+            "items": [
+                [
+                    "span",
+                    None,
+                    "Kunhayammed v. State of Kerala",
+                    "[2000] Supp. 1 SCR 538 : (2000) 6 SCC 359",
+                ],
+                ["span", None, "[2007] (9) SCR 1113", "para 27"],
+            ],
+        },
+        {
+            "name": "Referred to",
+            "items": [
+                [
+                    "a",
+                    "/judgment/2019_9_1036_1050",
+                    "Surinder Pal Soni v. Sohan Lal",
+                    "[2019] 9 SCR 1036",
+                ]
+            ],
+        },
+    ]
