@@ -154,3 +154,21 @@ def test_pacing_applies_to_every_call():
     w.complete_json("s", "u", timeout=5)
     w.complete_json("s", "u", timeout=5)
     assert t.sleeps == [pytest.approx(2)]
+
+
+def test_json_mode_is_passed_on_only_when_set():
+    seen = []
+
+    class Inner:
+        model = "m"
+        last_usage = None
+
+        def complete_json(self, system, user, timeout, history=(), **kw):
+            seen.append(kw)
+            return {}
+
+    _, clock = make_clock()
+    w = wrapper(Inner(), clock)
+    w.complete_json("s", "u", 1)
+    w.complete_json("s", "u", 1, json_mode=False)
+    assert seen == [{}, {"json_mode": False}]
