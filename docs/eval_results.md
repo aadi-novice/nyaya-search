@@ -111,16 +111,13 @@ and the active version is untouched. `--skip-probes` skips the check.
 Activation therefore loads the embedder and reranker on the GPU; while the
 API holds the GPU, an urgent rollback needs `--skip-probes`.
 
-*   **Caveat, the seed threshold:** `nyaya-build load` stores the
-    `[refusal]` seed (`threshold_qwen` = 0.35) on a new version, and
-    `tune-threshold` writes only to the active version. On the Qwen scale
-    (tuned value 0.99691) 0.35 refuses almost nothing, so the probe on a
-    fresh version is expected to fail on correct refusals until the
-    threshold on that row is right. Not fixed here: either set the
-    `[refusal]` seed to the last tuned value (then the probe checks "the old
-    threshold on the new scale", the risk it guards), or let
-    `tune-threshold` target a `ready` version. Until then: activate with
-    `--skip-probes`, run `tune-threshold`, then `nyaya-eval probe`.
+*   **Which threshold a new version gets:** `nyaya-build load` copies the
+    active version's thresholds onto the new row (`inherited_thresholds` in
+    `store/loader.py`); the `[refusal]` seeds are used only when no version
+    is active. So the probe checks "the threshold in use, on the new score
+    scale", which is the risk it guards. If it fails, the new scale really
+    moved: activate with `--skip-probes`, run `tune-threshold`, then
+    `nyaya-eval probe`.
 
 ## Rerank depth (speed experiment, 2026-12-13; setting unchanged)
 
