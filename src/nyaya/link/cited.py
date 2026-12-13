@@ -14,11 +14,11 @@
 
 The parser chooses the list by the heading it finds, not by era. SCR and
 neutral citations are canonicalised by `nyaya.link.aliases` (the same code as
-the router and the aliases table). Printed SCR forms that module does not
-accept ("[2011] (8) SCR 815", "[1996] Suppl. 10 SCR 585",
-"[1993] 2 Suppl. SCR 376", "(1966) 3 SCR 352") are first rewritten to its
-"[year] [SUPP.] vol SCR page" form. A cite without a volume ("[1957] SCR 953")
-has no canonical form and stays unlinked.
+the router and the aliases table), which reads every printed SCR form
+("[2011] (8) SCR 815", "[1996] Suppl. 10 SCR 585", "[1993] 2 Suppl. SCR 376",
+"(1966) 3 SCR 352"); only OCR repairs specific to these lists are made here.
+A cite without a volume ("[1957] SCR 953") has no canonical form and stays
+unlinked.
 
 Resolution to a judgment happens at read time (the `cited_cases` rows join
 `aliases` in the same index version), so a cited case links as soon as the
@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from nyaya.link.aliases import canonical_citation, find_citations
+from nyaya.link.aliases import SCR_PATTERN, find_citations, scr_from_match
 
 CITED_COLUMNS = (
     "path",
@@ -69,42 +69,26 @@ class CitedEntry:
 
 # --- SCR forms ----------------------------------------------------------------------
 
-_NB = r"(?<![\dA-Za-z])"
-_NA = r"(?![\dA-Za-z])"
-_VOL = r"(?:\(\s*(\d{1,2})\s*\)|(\d{1,2}))"
-# year in [..], (..) or bare (OCR mixes the brackets), optional volume before
-# and after an optional "Supp."/"Suppl." marker, then SCR and the page
-_SCR_ANY = re.compile(
-    _NB
-    + r"[\[(]?\s*((?:1[89]|20)\d{2})(?:\s*[\])\[]\s*|\s+|(?=\())"
-    + _VOL
-    + r"?\s*(SUPPL?\b\.?)?\s*"
-    + _VOL
-    + r"?\s*S\.?\s*C\.?\s*R\.?\s*(\d{1,4})"
-    + _NA
-    + r"(?!\s+\d)",  # "SCR 7 46": a page split by OCR, ambiguous
-    re.IGNORECASE,
-)
-
-# OCR reads "]" after a year as "1": "[20151 9 SCR 890"
+# OCR reads "]" after a year as "1": "[20151 9 SCR 890". Fixed here only: in a
+# question "[20151 9 SCR" is a typo, not a cite, and is left alone.
 _OCR_YEAR_BRACKET = re.compile(r"([\[(]\s*(?:1[89]|20)\d{2})1(?=\s+\d)")
+# "SCR 7 46": a page split by OCR, ambiguous, so not linked. Cited lists only:
+# a question or an answer may follow a cite with a number ("... SCR 1036 2 ...").
+_SPLIT_PAGE = re.compile(r"\s+\d")
 
 
 def scr_canonical(text: str) -> str | None:
     """The canonical SCR string of the first SCR cite in `text`, else None.
 
-    Rewrites the printed variant to "[year] [SUPP. ]vol SCR page" and lets
-    `nyaya.link.aliases.canonical_citation` produce the canonical string.
+    The printed forms are read by `nyaya.link.aliases.SCR_PATTERN` (the same
+    pattern as the router and the aliases table); only OCR repairs live here.
     """
     text = _OCR_YEAR_BRACKET.sub(lambda m: m.group(1) + "]", text)
-    for m in _SCR_ANY.finditer(text):
-        year, supp = m.group(1), m.group(4)
-        vol = m.group(2) or m.group(3) or m.group(5) or m.group(6)
-        if vol is None:
-            continue  # "[1957] SCR 953": no volume, no canonical form
-        form = f"[{year}] {'SUPP. ' if supp else ''}{int(vol)} SCR {int(m.group(7))}"
-        canon = canonical_citation(form)
-        if canon is not None and canon.startswith("scr:"):
+    for m in SCR_PATTERN.finditer(text):
+        if _SPLIT_PAGE.match(text, m.end()):
+            continue
+        canon = scr_from_match(m)
+        if canon is not None:
             return canon
     return None
 

@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -332,19 +332,25 @@ def create_app(
         )
 
     @app.get("/judgment/{path:path}", response_model=None)
-    def judgment(path: str, request: Request, highlight: str | None = None) -> Any:
+    def judgment(
+        path: str, request: Request, response: Response, highlight: str | None = None
+    ) -> Any:
+        # One URL, two bodies chosen by Accept: say so, or a cache may serve
+        # the page where the JSON was asked for (or the other way round).
+        vary = {"Vary": "Accept"}
         if _wants_html(request):
             # A citation link opened in the browser: the page renders the
             # judgment by fetching this same URL as JSON.
-            return FileResponse(WEB_DIR / "index.html", media_type="text/html")
+            return FileResponse(WEB_DIR / "index.html", media_type="text/html", headers=vary)
+        response.headers.update(vary)
         record = backend.get_judgment(path)
         if record is None:
-            raise HTTPException(404, f"judgment not found: {path}")
+            raise HTTPException(404, f"judgment not found: {path}", headers=vary)
         span = None
         if highlight:
             chunk = backend.get_chunk(highlight)
             if chunk is None or chunk.judgment_id != path:
-                raise HTTPException(404, f"chunk not found in {path}: {highlight}")
+                raise HTTPException(404, f"chunk not found in {path}: {highlight}", headers=vary)
             span = {
                 "chunk_id": chunk.chunk_id,
                 "char_start": chunk.char_start,
