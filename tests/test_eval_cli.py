@@ -208,3 +208,15 @@ def test_active_version():
     assert wiring.active_version(C(("v1",))) == "v1"
     with pytest.raises(RuntimeError):
         wiring.active_version(C(None))
+
+
+@pytest.mark.parametrize("command", ["retrieval", "tune-threshold", "latency"])
+def test_rerank_candidates_override(command):
+    settings = load_settings(env_file=None)
+    args = cli.build_parser().parse_args([command, "--rerank-candidates", "20"])
+    assert cli._rerank_override(args, settings).retrieval.rerank_candidates == 20
+    plain = cli.build_parser().parse_args([command])
+    assert cli._rerank_override(plain, settings) is settings
+    bad = cli.build_parser().parse_args([command, "--rerank-candidates", "0"])
+    with pytest.raises(ValueError, match="at least 1"):
+        cli._rerank_override(bad, settings)

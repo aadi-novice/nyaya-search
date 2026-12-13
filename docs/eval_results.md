@@ -91,6 +91,36 @@ the logit would refuse exactly the same questions. `threshold_cohere` is
 still the 0.20 seed (paid fallback, not tuned). Caveat: the same 40
 unanswerable questions are used for tuning and for G5 below.
 
+## Rerank depth (speed experiment, 2026-12-13; setting unchanged)
+
+The reranker is the slowest stage, and its time grows with
+`retrieval.rerank_candidates` (50). `nyaya-eval retrieval`, `tune-threshold`
+and `latency` now take `--rerank-candidates N` to try other values without
+editing `settings.toml`. All runs below use `dev_draft_v0` (44 questions) and
+the Qwen reranker, run one after another on the same machine; one question
+is 2.3 points.
+
+| Candidates | Judgment R@5 | Judgment MRR | Paragraph R@5 | Paragraph MRR | Median rerank | Median `/search` |
+|---|---|---|---|---|---|---|
+| 50 (current) | 0.705 | 0.555 | 0.614 | 0.438 | 4.2–4.6 s | 4.4–4.8 s |
+| 30 | 0.705 | 0.541 | 0.614 | 0.451 | 2.7 s | 2.9 s |
+| 20 | 0.682 | 0.541 | 0.591 | 0.436 | 1.9 s | 2.0 s |
+
+*   **Runs:** `retrieval-20261213T040144Z-dea790` (50),
+    `retrieval-20261213T040422Z-af2c48` (30) and
+    `retrieval-20261213T035730Z-e4e40f` (20). Timings are medians over the first 20 dev
+    questions through `pipeline.search` (no LLM), warm; the two 50 rows
+    bracket the 30 and 20 runs.
+*   **Refusals:** `tune-threshold --dry-run` picks 0.99691 at 50 and
+    0.99686 at 30; both refuse 95% of the unanswerable and 9.1% of the
+    answerable questions.
+*   **Recall@50** is not compared: with fewer candidates the reranked list
+    is shorter than 50.
+*   **Not adopted yet:** 30 keeps recall@5 and refusals and saves about
+    1.6 s, but judgment MRR falls 1.4 points (paragraph MRR rises 1.3).
+    The rule for this change was "less than 1 point lost", so the setting
+    stays at 50 until the author decides.
+
 ## Answers run (G1, G2, G5, G8, G9)
 
 Run `answers-20261117T160221Z-1038ae` (answer model `openai/gpt-oss-120b`,
