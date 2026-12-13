@@ -638,7 +638,12 @@ async function post(path, body, signal) {
 function renderDrafts(drafts) {
   const box = $("answer");
   clear(box);
-  if (!drafts.length) return;
+  if (!drafts.length) {
+    // a reset: the answer is being written again without streaming
+    box.append(renderPending(["answer"]));
+    setStage("answer", "running");
+    return;
+  }
   box.append(el("div", { className: "draft", "aria-busy": "true" }, [
     el("p", { className: "draft-note", text: "Draft. Checking quotes…" }),
     el("ol", { className: "draft-sentences" }, drafts.map((s) => el("li", { text: s }))),
@@ -870,6 +875,10 @@ async function onSubmit(event) {
       return;
     }
     renderNotices(a.data.notices);
+    if (a.data.searched_as && !(s.data && s.data.searched_as)) {
+      // /search did not report it (it failed or timed out): /ask rewrote the question
+      renderSearchedAs({ rewritten: true, legal_question: a.data.searched_as }, true);
+    }
     const haveSources = sources.size > 0;
     $("answer").append(...renderResponse(a.data, haveSources).filter(Boolean));
     annotateSources(a.data);
