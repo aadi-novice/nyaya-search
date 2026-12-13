@@ -266,6 +266,10 @@ class Filters(Contract):
 class AskRequest(Contract):
     question: str = Field(min_length=1)
     filters: Filters | None = None
+    # False: never rewrite this question before a refusal (`rewrite.before_refusal`).
+    # The page sends False when /rewrite already rewrote it, or when the reader
+    # asked to search their exact words.
+    allow_rewrite: bool = True
 
 
 class Versions(Contract):
@@ -287,6 +291,9 @@ class AskResponse(Contract):
     passages: list[PassageRef] = Field(default_factory=list)  # status = passages
     nearest_passages: list[PassageRef] = Field(default_factory=list)  # status = refused
     passages_note: str | None = None  # e.g. "no summary generated (LLM unavailable)"
+    # set when the question was rewritten once before a refusal and the
+    # rewritten question cleared the threshold: the question actually answered
+    searched_as: str | None = None
     notices: list[str]
     route: Route
     filters_applied: dict[str, Any]
@@ -318,6 +325,8 @@ class SearchResponse(Contract):
     passages_note: str | None = None
     top_score: float | None = None
     threshold: float | None = None  # the refusal threshold in force (hybrid route)
+    # as in AskResponse: the rewritten question that cleared the threshold
+    searched_as: str | None = None
     notices: list[str]
     route: Route
     filters_applied: dict[str, Any]

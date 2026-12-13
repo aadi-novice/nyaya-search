@@ -202,6 +202,10 @@ max_input_tokens = 6000
 max_output_tokens = 1200
 reasoning_effort = "low"
 repair_min_seconds_left = 4
+# POST /ask/stream (stream, then replace): the page shows draft sentences marked
+# "Checking quotes" while the LLM writes, then the checked answer replaces them.
+# Off until it is tested live; off means the page uses POST /ask only.
+stream = false
 
 [rewrite]
 # The page's "Plain language" switch: one extra LLM call that turns an everyday
@@ -210,6 +214,12 @@ repair_min_seconds_left = 4
 prompt = "rewrite_v1"
 timeout_s = 8
 max_chars = 300
+# One rewrite before a refusal (/search and /ask): a question whose top rerank
+# score is below the refusal threshold is rewritten once with the prompt above
+# and searched again; it is answered only if the retry clears the threshold.
+# Off until it is tested live: it can turn a correct refusal into an answer (G5).
+before_refusal = false
+before_refusal_min_seconds_left = 15
 
 [timeouts]
 request_s = 30

@@ -207,6 +207,10 @@ class Llm(_Section):
     # sent as `reasoning_effort` to reasoning models (gpt-oss); "" sends nothing
     reasoning_effort: str = ""
     repair_min_seconds_left: int
+    # POST /ask/stream: stream draft sentences while the LLM writes, then the
+    # checked answer replaces them. Off: the endpoint answers 404 and the page
+    # uses POST /ask only.
+    stream: bool = False
 
 
 class Rewrite(_Section):
@@ -215,6 +219,12 @@ class Rewrite(_Section):
     prompt: str = "rewrite_v1"  # prompts/<prompt>.md
     timeout_s: float = Field(default=8.0, gt=0)
     max_chars: int = Field(default=300, ge=20)  # a longer reply is not one question
+    # One rewrite before a refusal: when the top rerank score is below the
+    # threshold, rewrite the question once with the same prompt and search
+    # again. Off: no extra LLM call, and the refusal gate is as evaluated.
+    before_refusal: bool = False
+    # skip it unless this much of `timeouts.request_s` is left
+    before_refusal_min_seconds_left: float = Field(default=15.0, gt=0)
 
 
 class Timeouts(_Section):

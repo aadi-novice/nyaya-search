@@ -674,3 +674,168 @@ def test_page_searches_before_it_asks() -> None:
     assert 0 <= body.index('post("/search"') < body.index('post("/ask"')
     # citation chips find their passage card by chunk_id
     assert "focusSource(c.chunk_id, c.quote)" in js
+
+
+# --- POST /ask/stream (stream, then replace) and the flags on /health ------------------
+
+
+def stream_settings(on: bool = True):
+    s = load_settings(env_file=None)
+    return s.model_copy(update={"llm": s.llm.model_copy(update={"stream": on})})
+
+
+class StreamingBackend(FakeBackend):
+    def ask_stream(self, request: AskRequest, on_event: Any) -> AskResponse:
+        if request.question == "boom":
+            raise RuntimeError("database went away")
+        if request.question == "slow":
+            self.release.wait(5)
+        on_event({"type": "draft", "index": 0, "sentence": "A criminal case may be quashed."})
+        on_event({"type": "reset"})
+        on_event({"type": "draft", "index": 0, "sentence": "धारा 21 — again."})
+        return self.ask(request)
+
+
+def stream_client(backend: FakeBackend, on: bool = True) -> TestClient:
+    return TestClient(create_app(backend, settings=stream_settings(on), request_timeout_s=0.3))
+
+
+def events(r: Any) -> list[dict[str, Any]]:
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("application/x-ndjson")
+    return [json.loads(line) for line in r.text.splitlines() if line.strip()]
+
+
+def test_health_reports_both_flags_off_by_default(client: TestClient) -> None:
+    data = client.get("/health").json()
+    assert data["stream"] is False and data["rewrite_before_refusal"] is False
+
+
+def test_ask_stream_is_404_when_the_flag_is_off(client: TestClient) -> None:
+    assert client.post("/ask/stream", json={"question": "civil fir"}).status_code == 404
+
+
+def test_ask_stream_sends_drafts_then_the_checked_response() -> None:
+    backend = StreamingBackend()
+    with stream_client(backend) as c:
+        assert c.get("/health").json()["stream"] is True
+        got = events(c.post("/ask/stream", json={"question": "civil fir"}))
+    assert [e["type"] for e in got] == ["draft", "reset", "draft", "final"]
+    assert got[2]["sentence"] == "धारा 21 — again."
+    final = AskResponse.model_validate(got[-1]["response"])
+    assert final == ANSWERED  # the same response /ask gives
+    assert backend.traces == []  # the pipeline traces a finished request
+
+
+def test_ask_stream_failure_ends_with_an_error_response_and_a_trace() -> None:
+    backend = StreamingBackend()
+    with stream_client(backend) as c:
+        got = events(c.post("/ask/stream", json={"question": "boom"}))
+    assert [e["type"] for e in got] == ["final"]
+    assert got[0]["response"]["status"] == "error"
+    (_, resp, error) = backend.traces[0]
+    assert resp.status is Status.ERROR and "database went away" in (error or "")
+
+
+def test_ask_stream_timeout_ends_with_an_error_response() -> None:
+    backend = StreamingBackend()
+    with stream_client(backend) as c:
+        got = events(c.post("/ask/stream", json={"question": "slow"}))
+        backend.release.set()
+    assert got[-1]["type"] == "final" and got[-1]["response"]["status"] == "error"
+    assert "timeout" in (backend.traces[0][2] or "")
+
+
+def test_ask_stream_rejects_invalid_requests() -> None:
+    with stream_client(StreamingBackend()) as c:
+        assert c.post("/ask/stream", json={"question": ""}).status_code == 422
+
+
+def test_ask_accepts_allow_rewrite(client: TestClient, backend: FakeBackend) -> None:
+    ask(client, "civil fir", allow_rewrite=False)
+    assert backend.asked[-1].allow_rewrite is False
+
+
+def test_page_streams_only_when_the_server_says_so_and_falls_back_to_ask() -> None:
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    start = js.index("async function onSubmit")
+    body = js[start : js.index("\n}\n", start)]
+    # the stream is tried first, only with the flag, and /ask stays the fallback
+    assert "if (streamAnswers)" in body
+    assert body.index("askStream(body") < body.index('post("/ask"')
+    assert 'post("/ask/stream"' not in body
+    assert "streamAnswers = h.stream === true" in js
+    stream = _js_function(js, "askStream")
+    assert '"/ask/stream"' in stream and "getReader()" in stream
+    drafts = _js_function(js, "renderDrafts")
+    assert "Checking quotes" in drafts
+    for field in (".quote", ".label", ".citations", "passage_label"):
+        assert field not in drafts  # drafts show the sentence text only
+
+
+def test_page_never_rewrites_twice() -> None:
+    """Plain-language mode or "exact words": the server must not rewrite again."""
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    start = js.index("async function onSubmit")
+    body = js[start : js.index("\n}\n", start)]
+    assert "if (rewriteFirst || keepWordsOnce) body.allow_rewrite = false;" in body
+    assert body.index("body.allow_rewrite") < body.index("keepWordsOnce = false")
+    assert "s.data.searched_as" in body
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+def test_page_reads_the_event_stream() -> None:
+    """askStream with a fake fetch: lines split across reads, drafts, then the final."""
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    final = {"status": "answered", "answer": []}
+    lines = [
+        {"type": "draft", "index": 0, "sentence": "One — धारा."},
+        {"type": "reset"},
+        {"type": "draft", "index": 0, "sentence": "Two."},
+        {"type": "final", "response": final},
+    ]
+    text = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines)
+    script = (
+        "const shown = [];\n"
+        "const $ = () => ({});\n"
+        "const clear = () => {};\n"
+        "const el = () => ({ append() {} });\n"
+        + "async "
+        + _js_function(js, "askStream")
+        + "\nfunction renderDrafts(d) { shown.push(d.slice()); }\n"
+        + f"const text = {json.dumps(text)};\n"
+        + "const bytes = new TextEncoder().encode(text);\n"
+        + "const cuts = [0, 5, 31, 32, 60, bytes.length];\n"
+        + "function response(ok, parts) {\n"
+        + "  let i = 0;\n"
+        + "  const body = new ReadableStream({ pull(c) {\n"
+        + "    if (i < parts.length) c.enqueue(parts[i++]); else c.close(); } });\n"
+        + "  return { ok, body };\n"
+        + "}\n"
+        + "const parts = cuts.slice(1).map((end, k) => bytes.slice(cuts[k], end));\n"
+        + "(async () => {\n"
+        + "  globalThis.fetch = async () => response(true, parts);\n"
+        + "  const good = await askStream({ question: 'q' });\n"
+        + "  globalThis.fetch = async () => response(false, []);\n"
+        + "  const off = await askStream({ question: 'q' });\n"
+        + "  globalThis.fetch = async () => response(true, [bytes.slice(0, 40)]);\n"
+        + "  const cut = await askStream({ question: 'q' });\n"
+        + "  globalThis.fetch = async () => { throw new TypeError('network'); };\n"
+        + "  const down = await askStream({ question: 'q' });\n"
+        + "  console.log(JSON.stringify({ good, off, cut, down, shown }));\n"
+        + "})();\n"
+    )
+    out = subprocess.run(
+        ["node", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+        encoding="utf-8",
+    ).stdout
+    got = json.loads(out)
+    assert got["good"] == {"data": final}
+    assert got["off"] == {"failed": True}  # 404: the page falls back to /ask
+    assert got["cut"] == {"failed": True}  # no final event
+    assert got["down"] == {"failed": True}
+    assert got["shown"][:3] == [["One — धारा."], [], ["Two."]]

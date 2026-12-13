@@ -25,6 +25,11 @@
     "AskRequest": {
       "additionalProperties": false,
       "properties": {
+        "allow_rewrite": {
+          "default": true,
+          "title": "Allow Rewrite",
+          "type": "boolean"
+        },
         "filters": {
           "anyOf": [
             {
@@ -109,6 +114,18 @@
         },
         "route": {
           "$ref": "#/$defs/Route"
+        },
+        "searched_as": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Searched As"
         },
         "status": {
           "$ref": "#/$defs/Status"
@@ -1081,6 +1098,18 @@
         },
         "route": {
           "$ref": "#/$defs/Route"
+        },
+        "searched_as": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Searched As"
         },
         "status": {
           "$ref": "#/$defs/Status"

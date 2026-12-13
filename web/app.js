@@ -73,11 +73,16 @@ function renderNotices(notices) {
   for (const n of notices || []) list.append(el("li", { text: n }));
 }
 
+// llm.stream on the server (from /health): write the answer through
+// POST /ask/stream, showing draft sentences until the checked answer replaces them.
+let streamAnswers = false;
+
 async function loadNotices() {
   try {
     const r = await fetch("/health");
     if (!r.ok) return;
     const h = await r.json();
+    streamAnswers = h.stream === true;
     renderNotices(h.notices);
     if (h.active_version) {
       $("index-version").textContent = "Index " + h.active_version;
@@ -624,6 +629,76 @@ async function post(path, body, signal) {
   }
 }
 
+// --- stream, then replace (POST /ask/stream) -------------------------------------------
+// The server sends one JSON event per line: "draft" (an unchecked sentence),
+// "reset" (drop the drafts), then "final" with the same AskResponse as /ask.
+// Drafts are shown as text only, marked as unchecked, and the checked answer
+// replaces them entirely. Any failure returns { failed } so the page falls back to /ask.
+
+function renderDrafts(drafts) {
+  const box = $("answer");
+  clear(box);
+  if (!drafts.length) {
+    // a reset: the answer is being written again without streaming
+    box.append(renderPending(["answer"]));
+    setStage("answer", "running");
+    return;
+  }
+  box.append(el("div", { className: "draft", "aria-busy": "true" }, [
+    el("p", { className: "draft-note", text: "Draft. Checking quotes…" }),
+    el("ol", { className: "draft-sentences" }, drafts.map((s) => el("li", { text: s }))),
+  ]));
+}
+
+async function askStream(body, signal) {
+  let r;
+  try {
+    r = await fetch("/ask/stream", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/x-ndjson" },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (e) {
+    return e && e.name === "AbortError" ? { aborted: true } : { failed: true };
+  }
+  if (!r.ok || !r.body) return { failed: true };
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  const drafts = [];
+  let buffered = "";
+  let final = null;
+  const handle = (text) => {
+    if (!text.trim()) return;
+    const event = JSON.parse(text);
+    if (event.type === "draft" && typeof event.sentence === "string") {
+      drafts.push(event.sentence);
+      renderDrafts(drafts);
+    } else if (event.type === "reset") {
+      drafts.length = 0;
+      renderDrafts(drafts);
+    } else if (event.type === "final") {
+      final = event.response;
+    }
+  };
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffered += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buffered.indexOf("\n")) >= 0) {
+        handle(buffered.slice(0, nl));
+        buffered = buffered.slice(nl + 1);
+      }
+    }
+    handle(buffered + decoder.decode());
+  } catch (e) {
+    return e && e.name === "AbortError" ? { aborted: true } : { failed: true };
+  }
+  return final ? { data: final } : { failed: true };
+}
+
 let inflight = null;
 
 // --- plain language ("I'm not a lawyer") -------------------------------------------------
@@ -648,7 +723,9 @@ function initialPlain() {
   try { return localStorage.getItem("nyaya-plain") === "1"; } catch (_) { return false; }
 }
 
-function renderSearchedAs(rw) {
+// `rescued`: the server rewrote the question once because the words as typed
+// matched no passage well enough (rewrite before refusal), not plain-language mode.
+function renderSearchedAs(rw, rescued) {
   const box = $("searched-as");
   clear(box);
   if (!rw) {
@@ -656,6 +733,10 @@ function renderSearchedAs(rw) {
     return;
   }
   const lines = [];
+  if (rescued) {
+    lines.push(el("p", { className: "searched-line", text:
+      "No passage matched your words closely enough, so the question was rewritten once and searched again." }));
+  }
   if (rw.rewritten) {
     lines.push(el("p", { className: "searched-line" }, [
       el("span", { className: "searched-label", text: "Searched as " }),
@@ -670,8 +751,10 @@ function renderSearchedAs(rw) {
   } else {
     lines.push(el("p", { className: "searched-line", text: "Searched as you wrote it" + (rw.note ? ": " + rw.note : "") + "." }));
   }
-  lines.push(el("p", { className: "searched-note", text:
-    "This shows what Supreme Court judgments say. It does not tell you what applies to your situation; for that, ask a lawyer." }));
+  if (!rescued) {
+    lines.push(el("p", { className: "searched-note", text:
+      "This shows what Supreme Court judgments say. It does not tell you what applies to your situation; for that, ask a lawyer." }));
+  }
   box.append(...lines);
   box.hidden = false;
 }
@@ -712,6 +795,9 @@ async function onSubmit(event) {
   const filters = readFilters();
   if (filters) body.filters = filters;
   const rewriteFirst = plainMode && !keepWordsOnce;
+  // Already rewritten (plain language), or the reader asked for their exact
+  // words: the server must not rewrite it again before a refusal.
+  if (rewriteFirst || keepWordsOnce) body.allow_rewrite = false;
   keepWordsOnce = false;
 
   if (inflight) inflight.abort();
@@ -754,6 +840,10 @@ async function onSubmit(event) {
     if (s.data) {
       renderNotices(s.data.notices);
       renderSources(s.data);
+      if (s.data.searched_as) {
+        // rewrite before refusal: the passages (and the answer) are for this question
+        renderSearchedAs({ rewritten: true, legal_question: s.data.searched_as }, true);
+      }
       const n = s.data.passages.length;
       setStage("search", "done", n ? "Found " + n + " passage" + (n === 1 ? "" : "s") : "No passages found");
     } else {
@@ -764,7 +854,20 @@ async function onSubmit(event) {
     // 2. the written answer, checked quote by quote
     setStage("answer", "running");
     setBusy(true, "Writing a checked answer", "answer");
-    const a = await post("/ask", body, controller.signal);
+    let a = null;
+    await healthReady;
+    if (streamAnswers) {
+      a = await askStream(body, controller.signal);
+      if (a.aborted) return;
+      if (a.failed) {
+        // drop any drafts and write the answer without streaming
+        clear($("answer"));
+        $("answer").append(renderPending(["answer"]));
+        setStage("answer", "running");
+        a = null;
+      }
+    }
+    if (!a) a = await post("/ask", body, controller.signal);
     if (a.aborted) return;
     clear($("answer"));
     if (!a.data) {
@@ -772,6 +875,10 @@ async function onSubmit(event) {
       return;
     }
     renderNotices(a.data.notices);
+    if (a.data.searched_as && !(s.data && s.data.searched_as)) {
+      // /search did not report it (it failed or timed out): /ask rewrote the question
+      renderSearchedAs({ rewritten: true, legal_question: a.data.searched_as }, true);
+    }
     const haveSources = sources.size > 0;
     $("answer").append(...renderResponse(a.data, haveSources).filter(Boolean));
     annotateSources(a.data);
@@ -871,7 +978,7 @@ async function showJudgment() {
 syncThemeToggle();
 $("theme-toggle").addEventListener("click", toggleTheme);
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncThemeToggle);
-loadNotices();
+const healthReady = loadNotices();
 if (location.pathname.startsWith("/judgment/")) {
   showJudgment();
 } else {
