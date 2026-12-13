@@ -93,8 +93,10 @@ paraphrase, its answer is the Held point, and it names no party.
     `unanswerable_v1` (40), unans-001, 005, ..., 037 (`refuse`).
     `tests/test_eval_probe.py` re-applies the rule to the source files and
     checks the committed file matches. The probes were picked without any
-    scores; in the 2026-11-17 answers run all 10 `answer` probes were
-    answered and all 10 `refuse` probes refused.
+    scores. In the 2026-11-17 answers run the end-to-end outcomes matched
+    (10 `answer` probes answered, 10 `refuse` probes refused), but that run
+    saved no top scores and a refusal there can also come from the answer
+    stage, so it does not show the gate alone.
 
 ## Adversarial format (`adversarial_v1.jsonl`)
 
